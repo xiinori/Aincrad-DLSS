@@ -150,6 +150,7 @@ namespace adlss
 
 		struct pending { sl::Constants constants{}; fg_inputs in; };
 		std::map<uint64_t, pending> g_pending;   // recorded, by native command list
+		std::atomic<bool> g_have_pending{ false };   // g_pending may hold something: spares every other submit the lock
 		std::deque<pending> g_submitted;         // submitted to the GPU, oldest first
 
 		// The type the settings ask for
@@ -400,6 +401,37 @@ namespace adlss
 
 		void give_inputs(const pending &p);
 
+		// Pausing (menus, loading) keeps frame generation's memory, so it comes back without a stutter. Once
+		// it's switched off in the settings that memory is given back, as NVIDIA's guide asks: after a second
+		// or so of presents, when nothing can be using it any more.
+		uint32_t g_off_presents = 0;
+		bool g_holds_memory = false;
+		void free_memory_when_off()
+		{
+			if (g_applied > 0)
+				g_holds_memory = true;
+			if (active_setting() != 0 || g_applied > 0)
+				g_off_presents = 0;
+			else if (g_holds_memory && ++g_off_presents == 120)
+			{
+				g_holds_memory = false;
+				if (g_method == method::fsr)
+					g_fsr.release_context();
+				else if (g_sl.free_resources != nullptr)
+				{
+					const sl::Result r = g_sl.free_resources(sl::kFeatureDLSS_G, sl::ViewportHandle(0));
+					if (r != sl::Result::eOk)
+					{
+						logf("frame generation: slFreeResources failed: %d", int(r));
+						return;
+					}
+				}
+				else
+					return;
+				logf("frame generation: switched off, its video memory is freed");
+			}
+		}
+
 		// Game-thread frame starts are seen and recent (a loading screen may not pump messages).
 		void write_entry(void **entry, void *value);
 
@@ -542,6 +574,7 @@ namespace adlss
 					logf("frame generation: first frame handed to FSR (render %ux%u, HUD-less image %s)", f.render.x, f.render.y, f.hudless ? "yes" : "no");
 			}
 			update_frame_limit_fsr();
+			free_memory_when_off();
 		}
 
 		void before_present()
@@ -584,6 +617,7 @@ namespace adlss
 			const bool have_inputs = g_tagged_run > 0 && (g_applied > 0 || g_tagged_run >= 3);
 			set_frame_generation(config_get().enabled && have_inputs);
 			update_frame_limit();
+			free_memory_when_off();
 			if (g_sl.dlssg_get_state && g_presents % 30 == 0)
 			{
 				sl::DLSSGState st{};
@@ -1320,14 +1354,17 @@ namespace adlss
 		// A command list was submitted: what it prepared belongs to the frame the next Present shows.
 		void on_execute(command_queue *, command_list *cl)
 		{
+			if (!g_have_pending.load(std::memory_order_acquire))
+				return;
 			std::lock_guard<std::recursive_mutex> lock(g_mutex);
-			if (g_pending.empty())
-				return;
 			const auto it = g_pending.find(cl->get_native());
-			if (it == g_pending.end())
-				return;
-			g_submitted.push_back(it->second);
-			g_pending.erase(it);
+			if (it != g_pending.end())
+			{
+				g_submitted.push_back(it->second);
+				g_pending.erase(it);
+			}
+			if (g_pending.empty())
+				g_have_pending.store(false, std::memory_order_release);
 		}
 
 		void on_init_device(device *dev)
@@ -1464,6 +1501,7 @@ namespace adlss
 		g_pending[cmd->get_native()] = p;   // handed over when the list is submitted
 		if (g_pending.size() > 64)
 			g_pending.clear();   // lists that never got submitted
+		g_have_pending.store(!g_pending.empty(), std::memory_order_release);
 	}
 
 	fg_status framegen_status()
@@ -1504,9 +1542,10 @@ namespace adlss
 	void framegen_register()
 	{
 		const config c = config_get();
-		// Streamline has to be in place when the game creates its swap chain: loaded at every start
-		// (fg_load_always) so frame generation can be switched on later without a restart.
-		g_launch_mode = c.frame_gen != 0 ? c.frame_gen : (c.fg_load_always ? 1 : 0);
+		// Streamline has to be in place when the game creates its swap chain. With frame
+		// generation off it's left out (loaded but unused it cost 155 vs 171 FPS on an RTX 5080, with the HUD capture in hud.cpp), unless
+		// fg_keep_loaded asks for it, to switch frame generation on later without a restart.
+		g_launch_mode = c.frame_gen != 0 ? c.frame_gen : (c.fg_keep_loaded ? 1 : 0);
 		g_game_thread_mode = c.fg_game_thread;
 		g_choice = c.fg_method;
 		if (c.frame_gen != 0)

@@ -13,13 +13,20 @@ namespace adlss
 		constexpr size_t view_to_clip = 448;
 		constexpr size_t view_to_clip_no_aa = 512;
 		constexpr size_t clip_to_prev_clip = 1808;
-		constexpr size_t needed = clip_to_prev_clip + 64;   // bytes we read
+		constexpr size_t needed = clip_to_prev_clip + 64;   // bytes frame generation needs
+		// Further on, only for the pre-exposure. The two sizes were seen in the game (v0.21 test 1's log), the
+		// rest follows from the order of UE 5.3's View parameters, so read_pre_exposure() checks them all.
+		constexpr size_t view_size_and_inv = 2000;     // float4 ViewSizeAndInvSize
+		constexpr size_t buffer_size_and_inv = 2048;   // float4 BufferSizeAndInvSize
+		constexpr size_t msaa_samples = 2112;          // int NumSceneColorMSAASamples
+		constexpr size_t pre_exposure = 2120;          // float PreExposure, then OneOverPreExposure
+		constexpr size_t read = 2240;                  // bytes we read
 	}
 
 	// One frame's inputs, captured when DLSS upscaled the screen view.
 	struct fg_inputs
 	{
-		float view[view_ub::needed / 4];   // copy of the View uniform buffer's first bytes
+		float view[view_ub::read / 4];   // copy of the View uniform buffer's first bytes
 		ID3D12Resource *depth = nullptr;   // our R32_FLOAT copy of the scene depth (render resolution)
 		ID3D12Resource *motion = nullptr;  // our decoded motion vectors
 		uint2 view_min, view_size;         // render viewport inside depth/motion

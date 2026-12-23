@@ -13,6 +13,7 @@ namespace adlss
 		bool fsr_reactive = true;        // FSR 3: mark particles and glass so they ghost less
 		int render_preset = 0;           // NVSDK_NGX_DLSS_Hint_Render_Preset value, 0 = SDK default
 		bool auto_exposure = true;
+		bool pre_exposure = true;        // hand UE's pre-exposure to the upscaler
 		float jitter_sign_x = 1.0f;
 		float jitter_sign_y = 1.0f;
 		bool mv_gamma = true;            // velocity encoding: gamma (UE 5.3 TSR) or linear
@@ -22,7 +23,7 @@ namespace adlss
 		bool mip_bias_auto = true;       // read by the UE4SS script: NVIDIA's DLSS mip bias, log2(render / output) - 1
 		float mip_bias = -0.3f;          // read by the UE4SS script when not auto: r.ViewTextureMipBias.Offset (Unreal's default -0.3)
 		int render_scale = 0;            // read by the UE4SS script, 0 = leave the game's value
-		bool tsr_history_100 = false;    // read by the UE4SS script
+		bool tsr_history_100 = true;     // read by the UE4SS script
 		bool character_full_tick = true; // read by the UE4SS script: update the player character every frame
 		int motion_blur = 0;             // read by the UE4SS script: 0 = the game's, 1 = off, 2 = custom strength (motion_blur_amount)
 		int motion_blur_amount = 25;     // 0-100 (Unreal's usual strength is 50)
@@ -33,7 +34,7 @@ namespace adlss
 		std::string fg_preload;          // read at launch: a DLL next to the game's exe to load before Streamline starts, empty = none
 		int fps_limit = -1;              // frame rate cap through Reflex (screen frames): -1 auto (just under the refresh rate), 0 off, else FPS
 		bool fps_limit_engine = true;    // always: cap through the game's own frame limit (t.MaxFPS via UE4SS), Reflex as backstop
-		bool fg_load_always = true;      // start Streamline at launch even with frame generation off, so it can be turned on without a restart
+		bool fg_keep_loaded = false;     // start Streamline (or AMD's swap chain) at launch even with frame generation off: no restart to turn it on, but about 0.6 ms per frame
 		bool fg_hudless = true;          // give frame generation the image without the HUD (HUD stays sharp; needs a restart)
 		bool fg_game_thread = true;      // always (falls back by itself if the hook fails): Reflex sleep + simulation markers on the game thread (frame start) instead of after Present
 		bool debug_log = false;          // log every TSR-family dispatch the add-on sees

@@ -32,14 +32,18 @@ namespace adlss
 		"render_scale=game\n"
 		"\n"
 		"; 1 = also set r.TSR.History.ScreenPercentage 100 (UE4SS script). TSR's history is never used once DLSS\n"
-		"; replaces it, so this saves VRAM and keeps TSR to a single pass. 0 = leave the game's value.\n"
-		"tsr_history_100=0\n"
+		"; or FSR replaces it, so this saves VRAM and keeps TSR to a single pass (recommended). 0 = leave the game's value.\n"
+		"tsr_history_100=1\n"
 		"\n"
 		"; DLSS only. Model preset: default, J, K, L or M. K = transformer model, best quality (recommended).\n"
 		"render_preset=K\n"
 		"\n"
 		"; 1 = the upscaler works out exposure itself (recommended, UE's scene colour is pre-exposed HDR).\n"
 		"auto_exposure=1\n"
+		"\n"
+		"; 1 = tell the upscaler how bright Unreal has already made each frame (pre-exposure). NVIDIA and AMD ask for it:\n"
+		"; earlier frames then still match when the game's exposure changes, for example going from a cave into daylight.\n"
+		"pre_exposure=1\n"
 		"\n"
 		"; Sharpening after DLSS or FSR, 0-100 (0 = off). DLSS itself no longer sharpens, so this is our own\n"
 		"; contrast-adaptive sharpening (like AMD's RCAS). Around 20-40 is a gentle amount.\n"
@@ -81,8 +85,8 @@ namespace adlss
 		"motion_blur=game\n"
 		"motion_blur_amount=25\n"
 		"\n"
-		"; Frame generation: off, 2x, 3x, 4x or dynamic. FSR Frame Generation always does 2x. Switches live (with\n"
-		"; fg_load_always=1 below).\n"
+		"; Frame generation: off, 2x, 3x, 4x or dynamic. FSR Frame Generation always does 2x. Turning it on needs a\n"
+		"; game restart, unless it was on when the game started or fg_keep_loaded=1 below. Everything else switches live.\n"
 		"frame_gen=off\n"
 		"\n"
 		"; Which frame generation: auto (DLSS on RTX 40/50 cards, FSR on everything else), dlss or fsr. DLSS needs\n"
@@ -99,9 +103,10 @@ namespace adlss
 		"; UE4SS script, so movement stays even) with Reflex as a backstop. Leave off if ReLimiter caps instead.\n"
 		"fps_limit=auto\n"
 		"\n"
-		"; 1 = load frame generation at every game start, even when it's off, so it can be turned on\n"
-		"; from the menu without restarting. 0 = only load it when frame_gen is on at start. Takes effect after a restart.\n"
-		"fg_load_always=1\n"
+		"; 1 = load frame generation at every game start, even when it's off, so it can be turned on from the menu\n"
+		"; without restarting. That costs frame rate while it's off (measured on an RTX 5080: 155 instead of 171 FPS).\n"
+		"; 0 = only load it when frame_gen is on at start (recommended). Takes effect after a restart.\n"
+		"fg_keep_loaded=0\n"
 		"\n"
 		"; 1 = give frame generation a copy of each frame taken just before the game draws its HUD, so the HUD\n"
 		"; isn't warped in generated frames. Takes effect after a restart.\n"
@@ -214,6 +219,7 @@ namespace adlss
 			else if (key == "fsr_reactive") c.fsr_reactive = ival != 0;
 			else if (key == "render_preset") c.render_preset = parse_preset(val);
 			else if (key == "auto_exposure") c.auto_exposure = ival != 0;
+			else if (key == "pre_exposure") c.pre_exposure = ival != 0;
 			else if (key == "sharpness") c.sharpness = std::max(0, std::min(100, ival));
 			else if (key == "mip_bias")
 			{
@@ -238,7 +244,7 @@ namespace adlss
 			else if (key == "fg_method") { const std::string v = lower(val); c.fg_method = v == "dlss" ? fg_choice::dlss : v == "fsr" ? fg_choice::fsr : fg_choice::automatic; }
 			else if (key == "fg_preload") c.fg_preload = lower(val) == "off" || val == "0" ? std::string() : val;
 			else if (key == "fg_hudless") c.fg_hudless = ival != 0;
-			else if (key == "fg_load_always") c.fg_load_always = ival != 0;
+			else if (key == "fg_keep_loaded") c.fg_keep_loaded = ival != 0;
 			else if (key == "fps_limit") c.fps_limit = lower(val) == "auto" ? -1 : std::max(0, std::min(1000, ival));
 		}
 		fclose(f);
@@ -266,11 +272,39 @@ namespace adlss
 		return (slash == std::wstring::npos ? std::wstring() : s_path.substr(0, slash + 1)) + name;
 	}
 
+	// v0.21 replaced fg_load_always. The old default ini also explains it in two comments, which would now be wrong.
+	static bool refresh_old_comments(std::vector<std::string> &lines)
+	{
+		bool changed = false;
+		for (size_t i = 0; i < lines.size(); ++i)
+		{
+			if (lines[i].empty() || lines[i][0] != ';')
+				continue;
+			const std::string hint = "Switches live (with";
+			const size_t at = lines[i].find(hint + " fg_load_always=1 below).");
+			if (at != std::string::npos)   // on one line in older files
+				lines[i] = lines[i].substr(0, at) + "Turning it on needs a game restart.";
+			else if (i > 0 && lines[i] == "; fg_load_always=1 below)." && lines[i - 1].find(hint) != std::string::npos)
+			{
+				lines[i - 1].erase(lines[i - 1].find(hint));
+				lines[i] = "; Turning it on needs a game restart.";
+			}
+			else if (lines[i].rfind("; 1 = load frame generation", 0) == 0 && lines[i].find("so it can be turned on") != std::string::npos &&
+				i + 1 < lines.size() && lines[i + 1].rfind("; from the menu without restarting. 0 = only load it when", 0) == 0)
+				lines.erase(lines.begin() + i, lines.begin() + i + 2), --i;
+			else
+				continue;
+			changed = true;
+		}
+		return changed;
+	}
+
 	// Settings from earlier test versions that no longer do anything: taken out of the file at start
 	static void remove_obsolete_keys_locked()
 	{
 		static const char *const obsolete[] = { "bias_mask", "bias_mask_strength", "show_mask", "camera_smoothing", "camera_lag_off",
-			"fps_limit_engine", "fg_game_thread", "film_grain_off", "chromatic_aberration_off", "tsr_light" };
+			"fps_limit_engine", "fg_game_thread", "film_grain_off", "chromatic_aberration_off", "tsr_light",
+			"fg_load_always" };   // replaced by fg_keep_loaded: it was 1 in every ini by default, and costs frame rate
 		std::vector<std::string> lines;
 		bool removed = false;
 		if (FILE *f = _wfopen(s_path.c_str(), L"rb"))
@@ -296,6 +330,8 @@ namespace adlss
 			}
 			fclose(f);
 		}
+		if (refresh_old_comments(lines))
+			removed = true;
 		if (!removed)
 			return;
 		if (FILE *f = _wfopen(s_path.c_str(), L"wb"))
@@ -303,7 +339,7 @@ namespace adlss
 			for (const std::string &l : lines)
 				fprintf(f, "%s\r\n", l.c_str());
 			fclose(f);
-			logf("config: removed settings that no longer do anything");
+			logf("config: removed settings and comments that no longer apply");
 		}
 	}
 
@@ -395,6 +431,7 @@ namespace adlss
 			{ "tsr_history_100", c.tsr_history_100 ? "1" : "0" },
 			{ "render_preset", preset_name(c.render_preset) },
 			{ "auto_exposure", c.auto_exposure ? "1" : "0" },
+			{ "pre_exposure", c.pre_exposure ? "1" : "0" },
 			{ "sharpness", std::to_string(c.sharpness) },
 			{ "mip_bias", c.mip_bias_auto ? std::string("auto") : mip_bias_str(c.mip_bias) },
 			{ "jitter_sign_x", c.jitter_sign_x < 0 ? "-1" : "1" },
@@ -409,7 +446,7 @@ namespace adlss
 			{ "motion_blur_amount", std::to_string(c.motion_blur_amount) },
 			{ "frame_gen", frame_gen_name(c.frame_gen) },
 			{ "fg_method", fg_method_name(c.fg_method) },
-			{ "fg_load_always", c.fg_load_always ? "1" : "0" },
+			{ "fg_keep_loaded", c.fg_keep_loaded ? "1" : "0" },
 			{ "fg_hudless", c.fg_hudless ? "1" : "0" },
 			{ "fps_limit", c.fps_limit < 0 ? "auto" : c.fps_limit == 0 ? "off" : std::to_string(c.fps_limit) },
 			{ "debug_log", c.debug_log ? "1" : "0" },

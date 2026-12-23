@@ -131,7 +131,7 @@ int wmain(int argc, wchar_t **argv)
 
 	// ---- the script's sign of life ----
 	const std::wstring script = g_dir + L"AincradDLSS.script.txt";
-	write_file(script, "version=0.20\n", 13);
+	write_file(script, "version=" ADLSS_VERSION_NUMBER "\n", sizeof("version=" ADLSS_VERSION_NUMBER "\n") - 1);
 	HANDLE f = CreateFileW(script.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
 	const FILETIME old = { 0, 30000000 };
 	SetFileTime(f, nullptr, nullptr, &old);

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "config.hpp"
 #include "fsr.hpp"
+#include "gpu_timer.hpp"
 
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
@@ -23,6 +24,7 @@ namespace adlss
 		float2 jitter;         // InputJitter, input pixels
 		float2 velocity_to_pixels;  // ScreenVelocityToInputPixelVelocity
 		bool camera_cut = false;
+		float pre_exposure = 1.0f;   // what UE already multiplied the scene colour by
 		float near_plane = 0;       // from UE's View buffer, 0 = not known (FSR uses these two)
 		float fov_y = 0;            // radians
 	};
@@ -59,7 +61,7 @@ namespace adlss
 		// Runs the upscaler on what prepare() produced and writes the result into the game's TSR outputs.
 		bool upscale(command_list *cmd, const tsr_outputs &out, const config &cfg);
 
-		void on_present();
+		void on_present(ID3D12CommandQueue *queue);
 		uint64_t frame() const { return _frame; }
 		// Our copies from the last prepare(), left in NON_PIXEL_SHADER_RESOURCE (frame generation reads them)
 		ID3D12Resource *depth_texture() const { return _depth_ring[_ring].res; }
@@ -84,7 +86,7 @@ namespace adlss
 		bool evaluate_fsr(ID3D12GraphicsCommandList *cl, const tsr_outputs &out, const config &cfg);
 		bool ensure_texture(texture &t, uint2 size, DXGI_FORMAT format, const wchar_t *name);
 		void release_texture(texture &t);
-		void transition(ID3D12GraphicsCommandList *cl, texture &t, D3D12_RESOURCE_STATES to);
+		void transition(ID3D12GraphicsCommandList *cl, std::initializer_list<texture *> list, D3D12_RESOURCE_STATES to);   // one barrier call
 		uint32_t alloc_descriptors(uint32_t count);
 		D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle(uint32_t index) const;
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle(uint32_t index) const;
@@ -106,6 +108,11 @@ namespace adlss
 		backend _backend = backend::none;
 		std::string _note;
 		fsr_upscaler _fsr;
+		gpu_timer _timer;
+		uint2 _timed_render, _timed_output;   // what _timer is averaging
+		backend _timed_backend = backend::none;
+		int _timed_preset = -1;
+		uint64_t _timed_at = 0;               // evaluation it changed at
 		LARGE_INTEGER _last_upscale = {};   // FSR wants the time between frames
 
 		ID3D12DescriptorHeap *_heap = nullptr;

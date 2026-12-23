@@ -21,6 +21,9 @@ namespace adlss
 		int quality_mode = -1;
 		int preset = 0;
 		uint64_t evaluations = 0;
+		bool gpu_timed = false;          // the three below are known
+		float gpu_prep = 0, gpu_upscale = 0, gpu_output = 0;   // GPU milliseconds of our passes
+		float pre_exposure = 0;          // UE's, 0 = not known
 		std::string problem;             // last reason TSR had to run instead
 		std::string script_problem;      // the UE4SS script isn't running, or is another version
 	};

@@ -19,11 +19,10 @@ namespace adlss
 	{
 		struct __declspec(uuid("8c1f0b52-6a7e-4b1d-9c55-3e2f4a9d7b61")) hud_cmd
 		{
-			uint64_t rtv_res[8] = {};
+			uint64_t rtv_res = 0;   // render target 0
 			uint32_t rtv_count = 0;
 			uint64_t pso = 0;
 			uint64_t cmd_id = 0;
-			bool slate = false;      // bound pipeline is a UI pipeline
 			bool rt_bb = false;      // render target 0 is a back buffer
 		};
 
@@ -226,12 +225,12 @@ namespace adlss
 			if (s == nullptr)
 				return;
 			s->rtv_count = std::min<uint32_t>(count, 8);
-			for (uint32_t i = 0; i < s->rtv_count; ++i)
-				s->rtv_res[i] = rtvs[i].handle ? cmd->get_device()->get_resource_from_view(rtvs[i]).handle : 0;
+			// Only the first one matters: the UI is drawn to a single target
+			s->rtv_res = s->rtv_count > 0 && rtvs[0].handle ? cmd->get_device()->get_resource_from_view(rtvs[0]).handle : 0;
 			s->rt_bb = false;
-			if (s->rtv_count > 0 && s->rtv_res[0] != 0)
+			if (s->rtv_res != 0)
 				for (const auto &b : g_bb_fast)
-					if (b.load(std::memory_order_relaxed) == s->rtv_res[0])
+					if (b.load(std::memory_order_relaxed) == s->rtv_res)
 						s->rt_bb = true;
 		}
 
@@ -239,31 +238,29 @@ namespace adlss
 		{
 			if ((static_cast<uint32_t>(stages) & static_cast<uint32_t>(pipeline_stage::pixel_shader)) == 0)
 				return;
-			hud_cmd *s = cmd->get_private_data<hud_cmd>();
-			if (s == nullptr)
-				return;
-			s->pso = p.handle;
-			s->slate = false;
-			if (g_capture)
-			{
-				std::shared_lock<std::shared_mutex> lock(g_pipes_mx);
-				auto it = g_pipes.find(p.handle);
-				s->slate = it != g_pipes.end() && it->second.slate;
-			}
+			if (hud_cmd *s = cmd->get_private_data<hud_cmd>())
+				s->pso = p.handle;
+		}
+
+		bool is_slate(uint64_t pso)
+		{
+			std::shared_lock<std::shared_mutex> lock(g_pipes_mx);
+			const auto it = g_pipes.find(pso);
+			return it != g_pipes.end() && it->second.slate;
 		}
 
 		// Before the first UI draw onto the screen this frame: copy the finished scene
 		void maybe_copy(command_list *cmd)
 		{
-			if (!g_capture)
+			// This runs for every draw of the game, so the cheap questions come first
+			if (!g_capture || !g_fg_on.load(std::memory_order_relaxed) || g_copied.load(std::memory_order_relaxed) || g_hudless.handle == 0)
 				return;
 			hud_cmd *s = cmd->get_private_data<hud_cmd>();
-			if (s == nullptr || !s->slate || !s->rt_bb || g_hudless.handle == 0 || !g_fg_on.load(std::memory_order_relaxed) ||
-				g_copied.load(std::memory_order_relaxed))
+			if (s == nullptr || !s->rt_bb || !is_slate(s->pso))
 				return;
 			if (g_copied.exchange(true))
 				return;
-			record_copy(cmd, { s->rtv_res[0] }, resource_usage::render_target);
+			record_copy(cmd, { s->rtv_res }, resource_usage::render_target);
 			++g_copies_ui;
 		}
 
@@ -274,7 +271,7 @@ namespace adlss
 				return;
 			uint32_t w = 0, h = 0;
 			format f = format::unknown;
-			const char *k = kind_of(s->rtv_res[0], &w, &h, &f);
+			const char *k = kind_of(s->rtv_res, &w, &h, &f);
 			if (std::strcmp(k, "other") == 0 || std::strcmp(k, "none") == 0)
 				return;
 			pipe_desc d;
@@ -286,7 +283,7 @@ namespace adlss
 			}
 			++g_lines;
 			logf("hud: cmd %llu %s %u x%u -> %s rt %016llx (fmt %d, %u RTs) | vs %016llx ps %016llx srvs %u inputs %u blend %d",
-				static_cast<unsigned long long>(s->cmd_id), what, a, b, k, static_cast<unsigned long long>(s->rtv_res[0]), int(f), s->rtv_count,
+				static_cast<unsigned long long>(s->cmd_id), what, a, b, k, static_cast<unsigned long long>(s->rtv_res), int(f), s->rtv_count,
 				static_cast<unsigned long long>(d.vs), static_cast<unsigned long long>(d.ps), d.ps_srvs, d.inputs, d.blend ? 1 : 0);
 		}
 
@@ -344,9 +341,9 @@ namespace adlss
 			if (hud_cmd *s = cmd->get_private_data<hud_cmd>())
 			{
 				s->rtv_count = 0;
+				s->rtv_res = 0;
 				s->pso = 0;
 				s->cmd_id = 0;
-				s->slate = false;
 				s->rt_bb = false;
 			}
 		}
@@ -403,7 +400,7 @@ namespace adlss
 	{
 		const config c = config_get();
 		// Per-draw callbacks cost a little on every draw call: only when something needs them
-		g_capture = (c.frame_gen != 0 || c.fg_load_always) && c.fg_hudless;
+		g_capture = (c.frame_gen != 0 || c.fg_keep_loaded) && c.fg_hudless;
 		g_recorder = c.debug_log;
 		if (!g_capture && !g_recorder)
 			return;

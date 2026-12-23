@@ -45,7 +45,7 @@ Single-pass TSR (history at 100%) is replaced at UpdateHistory. Two-pass TSR (hi
 
 ## Settings
 
-Open the ReShade menu (Home key) and pick the **Aincrad DLSS** tab. It shows whether DLSS is actually running (green) or why the game's TSR is running instead, and has every setting. Changes are saved to AincradDLSS.ini at once.
+Open the ReShade menu (Home key) and pick the **Aincrad DLSS** tab. It shows whether DLSS is actually running (green) or why the game's TSR is running instead, and has the settings (a few that only matter for troubleshooting, such as the jitter signs, are only in the ini). Changes are saved to AincradDLSS.ini at once.
 
 
 See `AincradDLSS.ini`. It is re-read when saved, so you can alt-tab, edit and see the change. `enabled=0` hands control straight back to TSR, which is handy for A/B comparisons.
@@ -58,6 +58,14 @@ Differences from the DLSS path: FSR has no input offsets, so the prep pass write
 
 `test\build_test.bat` builds and runs an offline check of the FSR path: it upscales a jittered, panning test pattern and compares it with the full-resolution one, with the right and the flipped jitter and motion signs.
 
+## Pre-exposure
+
+Unreal multiplies its scene colour by a pre-exposure that follows eye adaptation. NVIDIA's DLSS guide (3.9.2) says it must be passed to DLSS every frame, and AMD's FSR takes it too; without it, earlier frames no longer match while the game's exposure changes. It's read from UE's View uniform buffer (`view_ub` in `src/framegen.hpp`). The two sizes near it were seen in the game, the offset itself follows from the order of UE's View parameters, so `read_pre_exposure` only accepts it when the view size and buffer size next to it and the inverse right after it check out. Otherwise 1 is used, as before v0.21, and the log says so with the values it saw. `pre_exposure=0` turns it off for comparing.
+
+## GPU time
+
+`src/gpu_timer.hpp` puts timestamps around our passes. The menu shows the upscaler's own cost and the cost of the mod's two passes around it, and the log has a `GPU time:` line now and then.
+
 ## Sharpness and mip bias
 
 - **Sharpness** (`sharpness`, 0-100, 0 = off): DLSS no longer sharpens by itself (since DLSS 3.1), so the finalize pass applies contrast-adaptive sharpening in the style of AMD's RCAS on a 5-pixel cross, in a Reinhard-compressed range because the image is HDR scene colour. Live, no restart.
@@ -69,7 +77,7 @@ The UE4SS script can override the game's motion blur through console variables (
 
 ## Frame generation (DLSS-G)
 
-Set **Frame generation** in the menu (Off, 2x, 3x, 4x, Dynamic). It switches on and off live: Streamline is loaded at every start (`fg_load_always=1`, default) because it has to wrap the game's swap chain when the game creates it; with `fg_load_always=0` it's only loaded when frame generation is on at start, and turning it on needs a restart. There is no frame generation preset/model setting in Streamline; the model comes from the DLSS-G DLL NVIDIA's driver supplies. It needs an RTX 40/50 card and Windows' Hardware-accelerated GPU scheduling (Settings > System > Display > Graphics). The add-on loads NVIDIA Streamline from `Win64\streamline\`, has the game's swap chain created through Streamline, turns on Reflex, and hands DLSS-G our depth copy, our motion vectors and UE's camera matrices (View uniform buffer) each frame. Frame generation pauses in menus and loading screens, where DLSS isn't running. **Keep the HUD out of generated frames** (`fg_hudless`, on by default, needs a restart): the game draws its whole UI (Slate) onto the screen in one last batch, so just before the first UI draw each frame the add-on copies the finished scene and gives it to DLSS-G as the HUD-less image. DLSS-G then keeps the HUD from being warped with the scene. Streamline writes its own log to `Win64\streamline\sl.log`. See THIRD_PARTY_NOTICES.txt for credits.
+Set **Frame generation** in the menu (Off, 2x, 3x, 4x, Dynamic). Streamline has to wrap the game's swap chain when the game creates it, so turning frame generation on needs a restart if it was off at launch; turning it off and changing the mode are live. It isn't loaded while frame generation is off, because its swap chain costs an extra copy and a queue sync per frame even then, and the HUD capture runs too (together 155 vs 171 FPS on an RTX 5080 at 3440x1440). `fg_keep_loaded=1` loads it anyway, so it can be turned on live. (Before v0.21 that was the default, as `fg_load_always`.) There is no frame generation preset/model setting in Streamline; the model comes from the DLSS-G DLL NVIDIA's driver supplies. It needs an RTX 40/50 card and Windows' Hardware-accelerated GPU scheduling (Settings > System > Display > Graphics). The add-on loads NVIDIA Streamline from `Win64\streamline\`, has the game's swap chain created through Streamline, turns on Reflex, and hands DLSS-G our depth copy, our motion vectors and UE's camera matrices (View uniform buffer) each frame. Frame generation pauses in menus and loading screens, where DLSS isn't running. **Keep the HUD out of generated frames** (`fg_hudless`, on by default, needs a restart): the game draws its whole UI (Slate) onto the screen in one last batch, so just before the first UI draw each frame the add-on copies the finished scene and gives it to DLSS-G as the HUD-less image. DLSS-G then keeps the HUD from being warped with the scene. Streamline writes its own log to `Win64\streamline\sl.log`. See THIRD_PARTY_NOTICES.txt for credits.
 
 ### FSR Frame Generation
 

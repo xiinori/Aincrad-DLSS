@@ -35,7 +35,7 @@ namespace adlss
 
 	// ---- descriptors -------------------------------------------------------------------------
 	// Value stored per descriptor slot: a resource view handle, or for CBVs the buffer + offset.
-	struct descriptor_value { uint64_t a = 0; uint64_t b = 0; descriptor_type type = descriptor_type::sampler; };
+	struct descriptor_value { uint64_t a = 0; uint64_t b = 0; };
 	void descriptors_update(device *dev, uint32_t count, const descriptor_table_update *updates);
 	void descriptors_copy(device *dev, uint32_t count, const descriptor_table_copy *copies);
 	bool descriptors_read(device *dev, descriptor_table table, uint32_t offset, descriptor_value &out);

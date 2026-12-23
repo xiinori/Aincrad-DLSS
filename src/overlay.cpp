@@ -68,7 +68,17 @@ namespace adlss
 				}
 				if (s.fsr && !s.fsr_versions.empty())
 					ImGui::TextDisabled("Your card can run: %s", s.fsr_versions.c_str());
+				if (s.gpu_timed)
+				{
+					ImGui::Text("GPU time: %.2f ms", s.gpu_prep + s.gpu_upscale + s.gpu_output);
+					ImGui::SameLine();
+					ImGui::TextDisabled("(%s %.2f, the mod's own passes %.2f)", s.upscaler.c_str(), s.gpu_upscale, s.gpu_prep + s.gpu_output);
+				}
 				ImGui::TextDisabled("%s TSR replaced, depth %s", s.two_pass ? "two-pass" : "single-pass", s.depth_found ? "found" : "NOT found");
+				if (s.pre_exposure > 0)
+					ImGui::TextDisabled("The game's exposure: %.3f", s.pre_exposure);
+				else
+					ImGui::TextDisabled("The game's exposure: %s", config_get().pre_exposure ? "NOT found" : "not used (off under Advanced)");
 			}
 			else if (s.dlss_failed)
 			{
@@ -114,7 +124,7 @@ namespace adlss
 				changed = true;
 			}
 			help("Inserts generated frames between the game's frames (2x, 3x or 4x the frame rate; Dynamic picks per frame to reach your refresh rate). FSR always does 2x and works best from 60 game frames per second up. "
-				"Switches live (with \"Load frame generation at every start\" on, otherwise turning it on needs a restart). "
+				"Turning it on needs a game restart if it was off when the game started. Everything else switches live. "
 				"Frame limiters (ReLimiter, Display Commander) can fight with it: if the game stutters, turn their limiting off.");
 
 			{
@@ -157,13 +167,6 @@ namespace adlss
 				}
 			}
 
-			changed |= ImGui::Checkbox("Load frame generation at every start", &c.fg_load_always);
-			help("Prepares frame generation with the game even while frame generation is off, so you can turn it on from this menu without restarting. "
-				"Off = only loaded when frame generation is on at start. Takes effect after restarting the game.");
-			changed |= ImGui::Checkbox("Keep the HUD out of generated frames", &c.fg_hudless);
-			help("Gives frame generation a copy of each frame taken just before the game draws its HUD, so menus, health bars and text "
-				"aren't warped in the frames it adds. Takes effect after restarting the game.");
-
 			const fg_status f = framegen_status();
 			const ImVec4 green(0.35f, 0.85f, 0.35f, 1.0f), amber(1.0f, 0.75f, 0.2f, 1.0f), red(1.0f, 0.35f, 0.35f, 1.0f);
 			if (f.restart_needed)
@@ -175,7 +178,8 @@ namespace adlss
 			else if (f.started && f.wanted)
 				ImGui::TextColored(amber, "Frame generation is ready, paused (needs the upscaler active in the world)");
 			else if (f.started)
-				ImGui::TextDisabled("Frame generation is off (restart the game to unload it completely)");
+				ImGui::TextWrapped("Frame generation is off but still loaded, which costs some frame rate. %s", c.fg_keep_loaded ?
+					"Untick \"Keep frame generation loaded while it's off\" under Advanced and restart the game to get it back." : "Restart the game to get it back.");
 			if (f.started && f.running && f.wanted)
 			{
 				if (f.hudless)
@@ -268,9 +272,6 @@ namespace adlss
 				help("Tells FSR 3 where particles, glass and other see-through effects are, so it leans less on earlier frames there. FSR 4 doesn't need it.");
 			}
 
-			changed |= ImGui::Checkbox("Auto exposure", &c.auto_exposure);
-			help("Let the upscaler work out exposure itself. Recommended on: Unreal's scene colour is HDR.");
-
 			{
 				static int sharp = 0;
 				if (!ImGui::IsAnyItemActive())
@@ -350,20 +351,19 @@ namespace adlss
 
 			if (ImGui::CollapsingHeader("Advanced"))
 			{
-				bool flip_x = c.jitter_sign_x < 0.0f, flip_y = c.jitter_sign_y < 0.0f;
-				if (ImGui::Checkbox("Flip jitter X", &flip_x)) { c.jitter_sign_x = flip_x ? -1.0f : 1.0f; changed = true; }
-				ImGui::SameLine();
-				if (ImGui::Checkbox("Flip jitter Y", &flip_y)) { c.jitter_sign_y = flip_y ? -1.0f : 1.0f; changed = true; }
-				help("Only for testing. Leave both off unless the image shimmers in a fine pattern even when standing still.");
+				changed |= ImGui::Checkbox("Keep frame generation loaded while it's off (costs FPS while FG is off)", &c.fg_keep_loaded);
+				help("Lets you turn frame generation on from this menu without restarting the game. "
+					"If you play with frame generation on, this setting makes no difference to your frame rate, because it's loaded anyway. "
+					"If you play with it off, this lowers your frame rate for nothing: 159 instead of 175 FPS on an RTX 5080 at 3440x1440. "
+					"Takes effect after restarting the game.");
 
-				bool linear = !c.mv_gamma;
-				if (ImGui::Checkbox("Linear motion vectors", &linear)) { c.mv_gamma = !linear; changed = true; }
-				help("Leave off for UE 5.3 (its velocity is gamma encoded). Turn on only if moving objects smear badly.");
-
-				changed |= ImGui::Checkbox("Composite separate translucency", &c.composite_translucency);
-				help("Blend particles, glass and other translucent effects in before upscaling, as TSR does.");
-				changed |= ImGui::Checkbox("Write half-size image", &c.fill_half_res);
-				help("Also fill the half-size copy that bloom and eye adaptation read.");
+				changed |= ImGui::Checkbox("Keep the HUD out of generated frames", &c.fg_hudless);
+				help("Gives frame generation a copy of each frame taken just before the game draws its HUD, so menus, health bars and text "
+					"aren't warped in the frames it adds. Takes effect after restarting the game.");
+				changed |= ImGui::Checkbox("Auto exposure", &c.auto_exposure);
+				help("Let the upscaler work out exposure itself. Recommended on: Unreal's scene colour is HDR.");
+				changed |= ImGui::Checkbox("Follow the game's exposure changes", &c.pre_exposure);
+				help("Tells the upscaler how bright Unreal has already made each frame, as NVIDIA and AMD ask. Earlier frames then still match while the game's exposure adapts, for example when you walk from a cave into daylight. Switches live.");
 				changed |= ImGui::Checkbox("TSR history at 100%", &c.tsr_history_100);
 				help("Sets r.TSR.History.ScreenPercentage 100 through UE4SS. Saves VRAM and keeps TSR to one pass. Takes effect in a couple of seconds.");
 				changed |= ImGui::Checkbox("Verbose log", &c.debug_log);

@@ -5,7 +5,7 @@
 -- face_motion (experimental): turns on per-bone motion vectors for every skinned mesh, so animated
 -- characters (faces included, when they're bone-driven) write proper motion data for DLSS/TSR.
 
-local SCRIPT_VERSION = "0.20"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
+local SCRIPT_VERSION = "0.21"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
 
 local INI_CANDIDATES = {
     "../AincradDLSS.ini",          -- working directory is Win64\ue4ss
@@ -35,7 +35,7 @@ local function read_ini()
 end
 
 local function parse(text)
-    local cfg = { render_scale = 0, tsr_history_100 = false, enabled = true, face_motion = false, mouse_smoothing_off = true, character_full_tick = true, mip_bias = "auto",
+    local cfg = { render_scale = 0, tsr_history_100 = true, enabled = true, face_motion = false, mouse_smoothing_off = true, character_full_tick = true, mip_bias = "auto",
         motion_blur = "game", motion_blur_amount = 25 }
     for line in text:gmatch("[^\r\n]+") do
         local key, value = line:match("^%s*([%w_]+)%s*=%s*([^;#]-)%s*$")

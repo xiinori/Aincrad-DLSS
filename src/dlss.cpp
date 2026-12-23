@@ -105,6 +105,7 @@ namespace adlss
 			return false;
 		}
 
+		_timer.create(_d3d);
 		_ready = true;
 		logf("init: ready");
 		return ensure_ready(dev, cfg);   // now pick the upscaler
@@ -326,11 +327,13 @@ namespace adlss
 		safe_release(_prep_rs);
 		safe_release(_final_rs);
 		safe_release(_heap);
+		_timer.release();
 		_ready = false;
 	}
 
-	void dlss_engine::on_present()
+	void dlss_engine::on_present(ID3D12CommandQueue *queue)
 	{
+		_timer.set_queue(queue);
 		++_frame;
 		_fsr.on_present();
 		for (size_t i = 0; i < _parked.size();)
@@ -401,18 +404,24 @@ namespace adlss
 		t = texture();
 	}
 
-	void dlss_engine::transition(ID3D12GraphicsCommandList *cl, texture &t, D3D12_RESOURCE_STATES to)
+	void dlss_engine::transition(ID3D12GraphicsCommandList *cl, std::initializer_list<texture *> list, D3D12_RESOURCE_STATES to)
 	{
-		if (t.state == to)
-			return;
-		D3D12_RESOURCE_BARRIER b = {};
-		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		b.Transition.pResource = t.res;
-		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		b.Transition.StateBefore = t.state;
-		b.Transition.StateAfter = to;
-		cl->ResourceBarrier(1, &b);
-		t.state = to;
+		D3D12_RESOURCE_BARRIER b[8] = {};
+		UINT n = 0;
+		for (texture *t : list)
+		{
+			if (t->res == nullptr || t->state == to || n == 8)
+				continue;
+			b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b[n].Transition.pResource = t->res;
+			b[n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			b[n].Transition.StateBefore = t->state;
+			b[n].Transition.StateAfter = to;
+			++n;
+			t->state = to;
+		}
+		if (n != 0)
+			cl->ResourceBarrier(n, b);
 	}
 
 	uint32_t dlss_engine::alloc_descriptors(uint32_t count)
@@ -551,11 +560,8 @@ namespace adlss
 
 		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
 
-		transition(cl, _color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-		transition(cl, _motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-		transition(cl, _depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-		if (_has_reactive)
-			transition(cl, _reactive, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		_timer.begin(cl);
+		transition(cl, { &_color, &_motion, &_depth, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 		const uint32_t base = alloc_descriptors(8);
 		write_srv(base + 0, in.color, in.color_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -595,11 +601,8 @@ namespace adlss
 		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
 		cl->Dispatch((in.view_size.x + 7) / 8, (in.view_size.y + 7) / 8, 1);
 
-		transition(cl, _color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		transition(cl, _motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		transition(cl, _depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		if (_has_reactive)
-			transition(cl, _reactive, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		transition(cl, { &_color, &_motion, &_depth, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		_timer.mark(cl, gpu_timer::prep_end);
 
 		_last = in;
 		_last.extent = size;
@@ -691,7 +694,7 @@ namespace adlss
 		ep.InDepthSubrectBase = { _last.view_min.x, _last.view_min.y };
 		ep.InMVSubrectBase = { _last.view_min.x, _last.view_min.y };
 		ep.InOutputSubrectBase = { 0, 0 };
-		ep.InPreExposure = 1.0f;
+		ep.InPreExposure = _last.pre_exposure;
 		ep.InExposureScale = 1.0f;
 
 		const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(cl, _feature, _params, &ep);
@@ -730,6 +733,7 @@ namespace adlss
 		f.jitter = { _last.jitter.x * cfg.jitter_sign_x, _last.jitter.y * cfg.jitter_sign_y };
 		// Same convention as DLSS: previous minus current, in render pixels
 		f.mv_scale = { -_last.velocity_to_pixels.x, -_last.velocity_to_pixels.y };
+		f.pre_exposure = _last.pre_exposure;
 		f.frame_ms = float(std::clamp(ms, 1.0, 200.0));
 		if (_last.near_plane > 0)
 			f.near_plane = _last.near_plane;
@@ -753,13 +757,15 @@ namespace adlss
 
 		if (!ensure_texture(_output, out.out_size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS output"))
 			return false;
-		transition(cl, _output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		transition(cl, { &_output }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		_timer.mark(cl, gpu_timer::upscale_begin);
 		if (!(_backend == backend::fsr ? evaluate_fsr(cl, out, cfg) : evaluate_dlss(cl, out, cfg)))
 			return false;
 		_reset_next = false;
 
 		// ---- copy into the game's outputs -----------------------------------------------------
-		transition(cl, _output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		transition(cl, { &_output }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		_timer.mark(cl, gpu_timer::upscale_end);
 
 		const uint32_t base = alloc_descriptors(3);
 		write_srv(base + 0, _output);
@@ -783,16 +789,34 @@ namespace adlss
 		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
 		cl->Dispatch((out.out_size.x + 15) / 16, (out.out_size.y + 15) / 16, 1);
 
-		transition(cl, _output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		transition(cl, { &_output }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		_timer.end(cl);
 
 		const uint64_t evals = _evaluations;
 		const uint2 render = _last.view_size, output = out.out_size;
 		const int quality = _feature_quality, preset = _feature_preset;
 		const std::string upscaler = _backend == backend::fsr ? _fsr.version() : "DLSS";
+		if (_timed_render != render || _timed_output != output || _timed_backend != _backend || _timed_preset != preset)
+		{
+			_timed_render = render;
+			_timed_output = output;
+			_timed_backend = _backend;
+			_timed_preset = preset;
+			_timed_at = _evaluations;
+		}
+		// The first results still belong to the frames before the change
+		if (_evaluations == _timed_at + 20)
+			_timer.restart();
+		const gpu_timer::result gpu = _timer.get();
+		const bool timed = gpu.valid && _evaluations > _timed_at + 60;
+		if (timed && (_evaluations == _timed_at + 300 || _evaluations % 6000 == 0))
+			logf("GPU time: %.2f ms = inputs %.2f, %s %.2f, output %.2f (%ux%u -> %ux%u), pre-exposure %.4f", gpu.prep + gpu.upscale + gpu.output,
+				gpu.prep, upscaler.c_str(), gpu.upscale, gpu.output, render.x, render.y, output.x, output.y, _last.pre_exposure);
 		status_update([&](status &s) {
 			s.upscaler = upscaler; s.fsr = _backend == backend::fsr; s.fsr_versions = _fsr.available(); s.note = _note;
 			s.last_dlss_frame = s.frame; s.evaluations = evals; s.render = render; s.output = output;
 			s.quality_mode = quality; s.preset = preset; s.problem.clear();
+			s.gpu_timed = timed; s.gpu_prep = gpu.prep; s.gpu_upscale = gpu.upscale; s.gpu_output = gpu.output;
 		});
 		return true;
 	}

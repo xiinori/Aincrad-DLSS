@@ -220,7 +220,7 @@ namespace
 	// Reads UE's View uniform buffer (UpdateHistory b1): the camera, for frame generation and FSR.
 	bool read_view(device *dev, cmd_state &st, fg_inputs &fg)
 	{
-		const cb_result r = read_cbv(dev, st, 1, reinterpret_cast<uint8_t *>(fg.view), view_ub::needed, view_ub::needed, [](const uint8_t *c) {
+		const cb_result r = read_cbv(dev, st, 1, reinterpret_cast<uint8_t *>(fg.view), view_ub::read, view_ub::needed, [](const uint8_t *c) {
 			float p[16];
 			std::memcpy(p, c + view_ub::view_to_clip_no_aa, sizeof(p));
 			return std::abs(p[11] - 1.0f) < 1e-3f && p[0] > 0.0f && p[5] > 0.0f;   // perspective, w = view z
@@ -228,10 +228,43 @@ namespace
 		if (r != cb_result::ok)
 		{
 			if (log_gate("fg_view", 3, 5000))
-				logf("frame generation: could not read UE's View buffer (%s). State: %s", cb_result_str(r), describe_state(dev, st).c_str());
+				logf("could not read UE's View buffer (%s). State: %s", cb_result_str(r), describe_state(dev, st).c_str());
 			return false;
 		}
 		return true;
+	}
+
+	// UE multiplies the scene colour by its pre-exposure, which follows eye adaptation. Without knowing it,
+	// the upscaler sees its earlier frames as too bright or too dark whenever that changes.
+	// 0 = not found: the values around it aren't this frame's size and a buffer size.
+	float read_pre_exposure(const fg_inputs &fg, const tsr_inputs &in)
+	{
+		const float *const size = fg.view + view_ub::view_size_and_inv / 4, *const buffer = fg.view + view_ub::buffer_size_and_inv / 4;
+		const float value = fg.view[view_ub::pre_exposure / 4], inverse = fg.view[view_ub::pre_exposure / 4 + 1];
+		const auto matches = [](const float *v, uint2 s) {
+			return std::abs(v[0] - float(s.x)) < 1.0f && std::abs(v[1] - float(s.y)) < 1.0f && std::abs(v[2] * v[0] - 1.0f) < 1e-3f && std::abs(v[3] * v[1] - 1.0f) < 1e-3f;
+		};
+		int32_t samples = 0;
+		std::memcpy(&samples, fg.view + view_ub::msaa_samples / 4, sizeof(samples));
+		const bool ok = samples >= 1 && samples <= 8 && matches(size, in.view_size) && matches(buffer, { uint32_t(buffer[0] + 0.5f), uint32_t(buffer[1] + 0.5f) }) && std::isfinite(value) && value > 1e-8f && value < 1e8f &&
+			std::abs(value * inverse - 1.0f) < 1e-3f;
+		if (log_gate(ok ? "pre_exposure" : "pre_exposure_missing", ok ? 3 : 1, ok ? 3000 : 0))
+		{
+			if (ok)
+				logf("pre-exposure %.5f", value);
+			else
+			{
+				std::string s;
+				char b[32];
+				for (size_t i = view_ub::needed / 4; i < view_ub::read / 4; ++i)
+				{
+					snprintf(b, sizeof(b), " %.6g", fg.view[i]);
+					s += b;
+				}
+				logf("pre-exposure not found in UE's View buffer, using 1. Values from byte %zu:%s", view_ub::needed, s.c_str());
+			}
+		}
+		return ok ? value : 0.0f;
 	}
 
 	bool capture_fg(const tsr_inputs &in, fg_inputs &fg)
@@ -369,13 +402,18 @@ namespace
 
 		fg_inputs fg;
 		const bool want_fg = framegen_enabled();
-		const bool have_view = (want_fg || g_engine->active() == backend::fsr) && read_view(dev, st, fg);
+		const bool have_view = (want_fg || cfg.pre_exposure || g_engine->active() == backend::fsr) && read_view(dev, st, fg);
+		float pre_exposure = 0;
 		if (have_view)
 		{
 			const float *const proj = fg.view + view_ub::view_to_clip_no_aa / 4;
 			in.near_plane = proj[14];
 			in.fov_y = 2.0f * std::atan(1.0f / proj[5]);
+			pre_exposure = cfg.pre_exposure ? read_pre_exposure(fg, in) : 0.0f;
+			if (pre_exposure > 0)
+				in.pre_exposure = pre_exposure;
 		}
+		status_update([&](status &s) { s.pre_exposure = pre_exposure; });
 
 		if (!g_engine->prepare(cmd, in, cfg))
 		{
@@ -539,13 +577,13 @@ namespace
 		logf("swap chain %ux%u", d.texture.width, d.texture.height);
 	}
 
-	void on_present(command_queue *, swapchain *, const rect *, const rect *, uint32_t, const rect *)
+	void on_present(command_queue *queue, swapchain *, const rect *, const rect *, uint32_t, const rect *)
 	{
 		depth_end_frame();
 		diag_on_present();
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_engine != nullptr)
-			g_engine->on_present();
+			g_engine->on_present(reinterpret_cast<ID3D12CommandQueue *>(queue->get_native()));
 		status_update([](status &s) { ++s.frame; });
 	}
 

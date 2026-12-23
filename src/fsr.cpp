@@ -272,7 +272,7 @@ namespace adlss
 		d.upscaleSize = { f.upscaled.x, f.upscaled.y };
 		d.enableSharpening = false;   // our finalize pass sharpens, for DLSS and FSR alike
 		d.frameTimeDelta = f.frame_ms;
-		d.preExposure = 1.0f;
+		d.preExposure = f.pre_exposure;
 		d.reset = f.reset || _reset_next;
 		// Reversed, infinite depth: FSR takes the real near plane as "far", as AMD's own Unreal plugin does
 		d.cameraNear = FLT_MAX;

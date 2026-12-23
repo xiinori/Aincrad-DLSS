@@ -1,6 +1,7 @@
 #include "tracking.hpp"
 #include <memory>
 #include <algorithm>
+#include <cstring>
 #include <intrin.h>
 
 namespace adlss
@@ -136,11 +137,22 @@ namespace adlss
 	{
 		if (heap.handle == 0)
 			return nullptr;
+		// The game copies thousands of descriptors per frame, from several threads at once, between a few
+		// heaps. Each thread remembers the last ones it used, so the shared lock is rarely needed.
+		// (Entries of s_heaps are never removed, so these pointers stay valid.)
+		struct recent { uint64_t handle; heap_data *data; };
+		static thread_local recent t_recent[64] = {};
+		recent &r = t_recent[(heap.handle * 0x9E3779B97F4A7C15ull) >> 58];
+		if (r.handle == heap.handle)
+			return r.data;
 		{
 			std::shared_lock<std::shared_mutex> lock(s_heap_mutex);
 			const auto it = s_heaps.find(heap.handle);
 			if (it != s_heaps.end())
-				return it->second.get();
+			{
+				r = { heap.handle, it->second.get() };
+				return r.data;
+			}
 		}
 		if (!create)
 			return nullptr;
@@ -180,7 +192,6 @@ namespace adlss
 			for (uint32_t k = 0; k < u.count && offset + k < h->size; ++k)
 			{
 				descriptor_value v;
-				v.type = u.type;
 				switch (u.type)
 				{
 				case descriptor_type::constant_buffer:
@@ -215,8 +226,14 @@ namespace adlss
 				continue;
 			heap_data *const src = get_heap(src_heap, true);
 
-			for (uint32_t k = 0; k < c.count && dst_off + k < dst->size; ++k)
-				dst->slots[dst_off + k] = (src != nullptr && src_off + k < src->size) ? src->slots[src_off + k] : descriptor_value();
+			if (dst_off >= dst->size)
+				continue;
+			const uint32_t n = std::min(c.count, dst->size - dst_off);
+			const uint32_t known = src != nullptr && src_off < src->size ? std::min(n, src->size - src_off) : 0;
+			descriptor_value *const to = dst->slots.get() + dst_off;
+			if (known != 0)
+				memmove(to, src->slots.get() + src_off, known * sizeof(descriptor_value));
+			std::fill(to + known, to + n, descriptor_value());
 		}
 	}
 

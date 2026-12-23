@@ -18,6 +18,7 @@ namespace adlss
 		float2 jitter;                        // render pixels
 		float2 mv_scale;                      // motion * this = previous minus current, in render pixels
 		float frame_ms = 16.6f;
+		float pre_exposure = 1.0f;            // what UE already multiplied the colour by
 		float near_plane = 10.0f;             // Unreal units (cm)
 		float fov_y = 1.0f;                   // radians
 		bool reset = false;

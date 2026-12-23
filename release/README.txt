@@ -1,4 +1,4 @@
-Aincrad DLSS 0.20
+Aincrad DLSS 0.21
 =================
 
 Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works
@@ -7,7 +7,7 @@ HUD kept out of generated frames: DLSS (2x/3x/4x/dynamic) on RTX 40/50 cards, FS
 Also fixes the game's camera judder above 60 FPS, and adds sharpening, texture mip bias and
 motion blur controls.
 
-It is a ReShade add-on plus a small UE4SS script. Everything is set from the ReShade menu.
+It is a ReShade add-on plus a small UE4SS script. You set it up from the ReShade menu.
 
 
 REQUIREMENTS
@@ -68,8 +68,11 @@ upscaler is running (green) and has every setting:
 Settings are saved to EchoesofAincrad\Binaries\Win64\AincradDLSS.ini, which the mod creates at the
 first start. You can also edit that file while the game runs.
 
-Frame Generation switches on and off live. "Frame generation type", "Keep the HUD out of
-generated frames" and "Load frame generation at every start" take effect after a restart.
+Turning Frame Generation on needs a game restart if it was off when the game started. Turning it off and
+switching between 2x, 3x, 4x and Dynamic works live. "Frame generation type", "Keep the HUD out of
+generated frames" and "Keep frame generation loaded while it's off" (under Advanced) take effect after a
+restart. That last one lets you turn Frame Generation on without a restart, but lowers your frame rate
+while Frame Generation is off. If you play with Frame Generation on, it makes no difference.
 
 
 KNOWN CONFLICTS
