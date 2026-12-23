@@ -5,7 +5,7 @@
 -- face_motion (experimental): turns on per-bone motion vectors for every skinned mesh, so animated
 -- characters (faces included, when they're bone-driven) write proper motion data for DLSS/TSR.
 
-local SCRIPT_VERSION = "0.21"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
+local SCRIPT_VERSION = "0.21.1"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
 
 local INI_CANDIDATES = {
     "../AincradDLSS.ini",          -- working directory is Win64\ue4ss

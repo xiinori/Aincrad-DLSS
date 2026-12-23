@@ -32,6 +32,7 @@ namespace adlss
 		bool needs_driver = false;        // NVIDIA's own flag
 		std::string min_driver;           // "" = not given
 		bool out_of_date = false;         // init result: driver or DLL too old
+		bool not_found = false;           // init result: NGX didn't find the DLL
 		bool card_unsupported = false;    // from NGX's requirements check
 		bool windows_unsupported = false;
 		std::string code;                 // NVIDIA's error, "" = not given

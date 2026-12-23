@@ -120,6 +120,9 @@ int wmain(int argc, wchar_t **argv)
 	r.dll.what = dll_check::state::ok; r.dll.version = "310.5.0.0";
 	r.code = "0xBAD00001 FeatureNotSupported";
 	expect("generic", explain(r, true), "NVIDIA's code: 0xBAD00001");
+	r.not_found = true;
+	expect("DLL in place but not found", explain(r, true), "didn't find nvngx_dlss.dll");
+	r.not_found = false;
 	r.card_unsupported = true;
 	expect("RTX card is never blamed", explain(r, true), "refused to start");
 	r.needs_driver = true; r.min_driver = "512.15";

@@ -1,4 +1,4 @@
-Aincrad DLSS 0.21
+Aincrad DLSS 0.21.1
 =================
 
 Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works

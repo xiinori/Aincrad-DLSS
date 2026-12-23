@@ -289,6 +289,8 @@ namespace adlss
 		if (r.out_of_date)
 			return "Your NVIDIA driver" + (r.gpu.driver.empty() ? std::string() : " (" + r.gpu.driver + ")") + " or nvngx_dlss.dll" +
 				(r.dll.version.empty() ? std::string() : " (" + r.dll.version + ")") + " is too old. Update the driver first" + code;
+		if (r.not_found)   // the DLL is in place (checked above), so a new driver or download won't help
+			return "NVIDIA's software didn't find nvngx_dlss.dll, although it is in the right folder" + code + ". Restart the game; if it stays, report it with AincradDLSS.log";
 		return "NVIDIA's software refused to start DLSS" + code + ". Update the graphics driver, then download nvngx_dlss.dll again";
 	}
 

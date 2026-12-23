@@ -184,6 +184,7 @@ namespace adlss
 			{
 				why.code = ngx_result_str(code);
 				why.out_of_date = code == NVSDK_NGX_Result_FAIL_OutOfDate;
+				why.not_found = code == NVSDK_NGX_Result_FAIL_FeatureNotFound;
 			}
 			check_requirements(_d3d, info, why);
 			why.dll = check_dlss_dll(dir);

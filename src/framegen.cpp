@@ -827,9 +827,13 @@ namespace adlss
 				return error = "couldn't load sl.interposer.dll", false;
 
 			sl::Preferences pref{};
-			const wchar_t *paths[] = { dir.c_str() };
+			// Streamline starts NVIDIA's NGX before our upscaler does (dlss.cpp), and passes it these folders to
+			// look for DLLs in. The game's folder has to be among them: NGX keeps the first list it gets, so
+			// otherwise it doesn't find nvngx_dlss.dll there, and DLSS only starts on PCs where NVIDIA's driver
+			// has its own copy. Streamline takes its own DLLs from the first folder that has them.
+			const wchar_t *paths[] = { dir.c_str(), module_dir().c_str() };
 			pref.pathsToPlugins = paths;
-			pref.numPathsToPlugins = 1;
+			pref.numPathsToPlugins = 2;
 			pref.pathToLogsAndData = dir.c_str();
 			pref.logLevel = sl::LogLevel::eDefault;
 			pref.logMessageCallback = &on_sl_log;
