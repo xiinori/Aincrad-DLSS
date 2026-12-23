@@ -12,7 +12,7 @@ A ReShade add-on that replaces Unreal Engine 5.3's TSR upscaler in *Echoes of Ai
 | `AincradDLSS.ini` | Settings, edited live while the game runs |
 | `third_party/` | Headers: ReShade add-on API (BSD-3/MIT), Dear ImGui, NVIDIA Streamline and AMD FSR API (MIT). `get_dependencies.ps1` adds NVIDIA's DLSS SDK and the NVIDIA and AMD DLLs, which aren't in this repository |
 | `get_dependencies.ps1` | Downloads those from NVIDIA and AMD and checks their SHA-256 |
-| `release/` | Texts for the release zip and the script that makes it (`make_release.sh`, needs a Unix shell) |
+| `release/` | Texts for the release archive and the script that makes it (`make_release.sh`, needs a Unix shell and 7-Zip) |
 | `build.bat`, `install.bat`, `uninstall.bat` | Build with Visual Studio, copy into the game, remove |
 
 ## Build and install
@@ -105,7 +105,7 @@ With **Verbose log** on (at game start), F9 in game logs how one frame reaches t
 
 ## Troubleshooting
 
-Everything is logged to `Win64\AincradDLSS.log`.
+Everything is logged to `Win64\AincradDLSS.log`. It starts with a `setup:` block (`src/diag.cpp`): mod, ReShade and Windows versions, graphics card and driver, the NVIDIA, Streamline and FSR DLL versions, and UE4SS. A missing, misplaced, renamed or damaged `nvngx_dlss.dll` is named there. If NVIDIA refuses DLSS, the log has its error code and what it requires, and the menu gives the reason in one sentence. The UE4SS script writes `AincradDLSS.script.txt` when it starts; the add-on uses that to report whether the script runs and matches its version. `test\build_diag_test.bat` checks these messages without the game.
 
 - `found TSR UpdateHistory shader ...` lines should appear while the game loads. If they don't, the game's TSR shaders changed.
 - `depth NOT FOUND` in the UpdateHistory line: DLSS runs without depth (worse quality). Please include the log in a report.

@@ -30,6 +30,7 @@ namespace adlss
 		bool face_motion = false;        // read by the UE4SS script: per-bone motion vectors on characters
 		int frame_gen = 0;               // frame generation: 0 off, 2/3/4 = 2x/3x/4x, 5 = Dynamic (FSR always does 2x)
 		fg_choice fg_method = fg_choice::automatic;   // read at launch. automatic: DLSS where it runs, FSR elsewhere
+		std::string fg_preload;          // read at launch: a DLL next to the game's exe to load before Streamline starts, empty = none
 		int fps_limit = -1;              // frame rate cap through Reflex (screen frames): -1 auto (just under the refresh rate), 0 off, else FPS
 		bool fps_limit_engine = true;    // always: cap through the game's own frame limit (t.MaxFPS via UE4SS), Reflex as backstop
 		bool fg_load_always = true;      // start Streamline at launch even with frame generation off, so it can be turned on without a restart

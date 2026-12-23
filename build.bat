@@ -27,7 +27,7 @@ if /i "%~1"=="live" set "EXTRA=/DADLSS_LIVE_SWITCH"
 
 cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /GS /Zi /DNDEBUG /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS %EXTRA% ^
    /Isrc /Ithird_party\reshade /Ithird_party\imgui /Ithird_party\ngx\include /Ithird_party\streamline\include ^
-   src\main.cpp src\dlss.cpp src\fsr.cpp src\fsr_framegen.cpp src\swap_proxy.cpp src\tracking.cpp src\dxil.cpp src\config.cpp src\log.cpp src\overlay.cpp src\framegen.cpp src\hud.cpp ^
+   src\main.cpp src\dlss.cpp src\fsr.cpp src\fsr_framegen.cpp src\swap_proxy.cpp src\tracking.cpp src\dxil.cpp src\config.cpp src\log.cpp src\overlay.cpp src\framegen.cpp src\hud.cpp src\diag.cpp ^
    /Fobuild\ /Fdbuild\vc_obj.pdb /FS /LD /Fe:build\AincradDLSS.addon64 ^
    /link /DEBUG /OPT:REF /OPT:ICF third_party\ngx\lib\nvsdk_ngx_s.lib d3d12.lib dxgi.lib user32.lib advapi32.lib
 if errorlevel 1 (

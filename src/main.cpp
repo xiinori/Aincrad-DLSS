@@ -17,6 +17,7 @@
 #include "dlss.hpp"
 #include "framegen.hpp"
 #include "status.hpp"
+#include "diag.hpp"
 #include <cstring>
 #include <memory>
 #include <cmath>
@@ -541,6 +542,7 @@ namespace
 	void on_present(command_queue *, swapchain *, const rect *, const rect *, uint32_t, const rect *)
 	{
 		depth_end_frame();
+		diag_on_present();
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_engine != nullptr)
 			g_engine->on_present();
@@ -551,9 +553,12 @@ namespace
 	{
 		if (dev->get_api() != device_api::d3d12)
 			return;
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_device = dev;
-		logf("D3D12 device created");
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			g_device = dev;
+			logf("D3D12 device created");
+		}
+		diag_log_setup(reinterpret_cast<ID3D12Device *>(dev->get_native()));
 	}
 
 	void on_destroy_device(device *dev)
@@ -576,7 +581,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 			return FALSE;
 		set_module(module);
 		log_open(module_dir());
-		logf("Aincrad DLSS 0.19 loaded");
+		logf("Aincrad DLSS " ADLSS_VERSION " loaded");
 #ifdef ADLSS_LIVE_SWITCH
 		logf("live switching test build, not for release");   // release/make_release.sh looks for this text
 #endif

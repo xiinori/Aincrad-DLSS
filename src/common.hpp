@@ -30,6 +30,10 @@
 #include <imgui.h>
 #include <reshade.hpp>
 
+// The number is also in ue4ss/AincradDLSS/Scripts/main.lua (SCRIPT_VERSION); release/make_release.sh checks that they match.
+#define ADLSS_VERSION_NUMBER "0.20"
+#define ADLSS_VERSION ADLSS_VERSION_NUMBER   // a test build adds a suffix: ADLSS_VERSION_NUMBER " test 1"
+
 namespace adlss
 {
 	using namespace reshade::api;
@@ -45,9 +49,7 @@ namespace adlss
 	const std::wstring &module_dir();
 	void set_module(HMODULE module);
 
-	// PCI vendor id of the graphics card behind `device` (0 = unknown), and its name
-	constexpr uint32_t k_vendor_nvidia = 0x10DE;
-	uint32_t gpu_vendor(ID3D12Device *device, std::string *name = nullptr);
+	constexpr uint32_t k_vendor_nvidia = 0x10DE;   // PCI vendor id
 
 	struct uint2 { uint32_t x = 0, y = 0; bool operator==(const uint2 &o) const { return x == o.x && y == o.y; } bool operator!=(const uint2 &o) const { return !(*this == o); } };
 	struct int2 { int32_t x = 0, y = 0; };

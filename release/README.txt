@@ -1,4 +1,4 @@
-Aincrad DLSS 0.19
+Aincrad DLSS 0.20
 =================
 
 Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works
@@ -35,7 +35,7 @@ INSTALL
 1. Install ReShade with full add-on support into the game (see REQUIRED_DOWNLOADS.txt).
    Pick EchoesofAincrad\Binaries\Win64\EchoesofAincrad-Win64-Shipping.exe and DirectX 10/11/12.
 2. Install UE4SS for Echoes of Aincrad (see REQUIRED_DOWNLOADS.txt).
-3. Close the game. Open the zip's Game folder and copy the EchoesofAincrad folder into your
+3. Close the game. Open the download's Game folder and copy the EchoesofAincrad folder into your
    "Echoes of Aincrad" game folder, which already has a folder with that name (Steam: right-click
    the game > Manage > Browse local files). Let Windows merge the folders. The mod is in the right
    place if this file exists:
@@ -82,7 +82,8 @@ KNOWN CONFLICTS
 UNINSTALL
 ---------
 Delete these from EchoesofAincrad\Binaries\Win64:
-  AincradDLSS.addon64, AincradDLSS.ini, AincradDLSS.log, AincradDLSS.runtime.txt (if it's there)
+  AincradDLSS.addon64, AincradDLSS.ini, AincradDLSS.log, AincradDLSS.runtime.txt,
+  AincradDLSS.script.txt (the last two may not be there)
   and the folders AincradDLSS_docs, fsr, streamline and ue4ss\Mods\AincradDLSS
 ReShade, UE4SS and nvngx_dlss.dll are separate; remove them too if you no longer need them.
 
@@ -92,6 +93,8 @@ TROUBLESHOOTING
 - The mod logs to EchoesofAincrad\Binaries\Win64\AincradDLSS.log. Frame Generation's own log is
   Win64\streamline\sl.log.
 - DLSS or FSR doesn't start and the menu mentions TSR: check that the game's Anti-Aliasing Level isn't 0.
+- The "setup" lines at the top of that log list your graphics card, driver, DLSS files and UE4SS. Below
+  them, "DLSS can't start" gives the reason, and "UE4SS script is running" confirms the script works.
 - The ReShade menu tab says why DLSS, FSR or Frame Generation isn't running.
 - "Verbose log" in the menu (or debug_log=1 in the ini) writes more detail. Please include the log
   when you report a problem.

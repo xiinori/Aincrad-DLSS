@@ -61,7 +61,11 @@ namespace adlss
 					ImGui::Text("%u x %u  ->  %u x %u  (%.0f%%, %s, preset %s)", s.render.x, s.render.y, s.output.x, s.output.y,
 						percent, quality_name(s.quality_mode), preset_letter(s.preset));
 				if (!s.note.empty())
-					ImGui::TextColored(amber, "%s", s.note.c_str());
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, amber);
+					ImGui::TextWrapped("%s", s.note.c_str());
+					ImGui::PopStyleColor();
+				}
 				if (s.fsr && !s.fsr_versions.empty())
 					ImGui::TextDisabled("Your card can run: %s", s.fsr_versions.c_str());
 				ImGui::TextDisabled("%s TSR replaced, depth %s", s.two_pass ? "two-pass" : "single-pass", s.depth_found ? "found" : "NOT found");
@@ -86,6 +90,12 @@ namespace adlss
 			{
 				ImGui::TextColored(amber, "The game's TSR is running, not DLSS or FSR");
 				ImGui::TextWrapped("%s", s.problem.c_str());
+			}
+			if (!s.script_problem.empty())
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, amber);
+				ImGui::TextWrapped("%s", s.script_problem.c_str());
+				ImGui::PopStyleColor();
 			}
 		}
 

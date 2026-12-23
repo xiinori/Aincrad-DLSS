@@ -5,8 +5,16 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ADDON=$1; OUT=$(cd "$2" && pwd)
 if grep -qa 'live switching test build' "$ADDON"; then echo "This is the live switching test build. Run build.bat without 'live' for a release."; exit 1; fi
-VER=$(grep -o 'Aincrad DLSS [0-9.]* loaded' "$ROOT/src/main.cpp" | awk '{print $3}')
-# The zip holds only the Game folder, to copy into the game by hand. No .bat files: Nexus Mods'
+# "0.20", or "0.20-test2" for a test build
+NUM=$(sed -n 's/^#define ADLSS_VERSION_NUMBER "\([0-9.]*\)".*/\1/p' "$ROOT/src/common.hpp")
+SUFFIX=$(sed -n 's/^#define ADLSS_VERSION ADLSS_VERSION_NUMBER " \([^"]*\)".*/\1/p' "$ROOT/src/common.hpp")
+TEXT="Aincrad DLSS $NUM${SUFFIX:+ $SUFFIX} loaded"   # what this version logs at start
+VER="$NUM${SUFFIX:+-$(echo "$SUFFIX" | tr -d ' ')}"
+if [ -z "$NUM" ]; then echo "No version number found in src/common.hpp"; exit 1; fi
+if ! grep -q "^local SCRIPT_VERSION = \"$NUM\"" "$ROOT/ue4ss/AincradDLSS/Scripts/main.lua"; then echo "SCRIPT_VERSION in main.lua isn't $NUM"; exit 1; fi
+if ! grep -qaF "$TEXT" "$ADDON"; then echo "$ADDON isn't version $VER. Run build.bat again."; exit 1; fi
+SEVENZIP=$(command -v 7z || command -v 7zz || command -v 7za || ls "/c/Program Files/7-Zip/7z.exe" 2>/dev/null) || { echo "7-Zip not found"; exit 1; }
+# The .7z holds only the Game folder, to copy into the game by hand. No .bat files: Nexus Mods'
 # automatic scan has trouble with them. No AincradDLSS.ini either: the add-on writes it at the first start, and an
 # update must not overwrite the player's settings.
 NAME="AincradDLSS-v$VER"; if [ "$3" = dlss-only ]; then NAME="$NAME-DLSS-only"; fi
@@ -30,5 +38,5 @@ else
 fi
 # Windows line endings for text files
 find "$PKG" -name '*.txt' -o -name '*.lua' | while read -r f; do sed -i 's/\r$//; s/$/\r/' "$f"; done
-(cd "$PKG" && rm -f "$OUT/$NAME.zip" && zip -qr "$OUT/$NAME.zip" Game)
+(cd "$PKG" && rm -f "$OUT/$NAME.7z" && "$SEVENZIP" a -t7z -mx=9 -bso0 -bsp0 "$OUT/$NAME.7z" Game)
 echo "$PKG"

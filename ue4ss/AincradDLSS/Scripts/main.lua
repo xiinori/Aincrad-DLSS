@@ -5,6 +5,8 @@
 -- face_motion (experimental): turns on per-bone motion vectors for every skinned mesh, so animated
 -- characters (faces included, when they're bone-driven) write proper motion data for DLSS/TSR.
 
+local SCRIPT_VERSION = "0.20"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
+
 local INI_CANDIDATES = {
     "../AincradDLSS.ini",          -- working directory is Win64\ue4ss
     "AincradDLSS.ini",
@@ -219,12 +221,24 @@ local function player_pawn()
     return nil
 end
 
+-- Tells the add-on that this script runs, and which version, for its log and menu. Once per launch.
+local reported = false
+local function report_running(ini_path)
+    if reported then return end
+    reported = true
+    local f = io.open((ini_path:gsub("AincradDLSS%.ini$", "AincradDLSS.script.txt")), "w")
+    if not f then log("can't write AincradDLSS.script.txt") return end
+    f:write("version=" .. SCRIPT_VERSION .. "\n")
+    f:close()
+end
+
 local function apply(force)
     local text, path = read_ini()
     if not text then
         if force then log("AincradDLSS.ini not found (looked next to the ReShade add-on)") end
         return
     end
+    report_running(path)
 
     local pc = player_controller()
     local pc_changed = pc ~= nil and pc:IsValid() and pc:GetAddress() ~= last_pc

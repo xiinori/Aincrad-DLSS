@@ -89,6 +89,11 @@ namespace adlss
 		"; Windows' Hardware-accelerated GPU scheduling. Works with either upscaler. Takes effect after a restart.\n"
 		"fg_method=auto\n"
 		"\n"
+		"; For RTX 20/30 experiments, off by default: the file name of a DLL next to the game's exe (for example version.dll)\n"
+		"; to load just before Streamline, NVIDIA's frame generation library, starts. Needs fg_method=auto or dlss.\n"
+		"; Not in the menu. Takes effect after a restart.\n"
+		"fg_preload=off\n"
+		"\n"
 		"; Frame rate limit while frame generation runs: auto (just under your refresh rate, keeps G-Sync smooth),\n"
 		"; off, or a number of frames per second on screen. Applied through the game's own cap (t.MaxFPS, set by the\n"
 		"; UE4SS script, so movement stays even) with Reflex as a backstop. Leave off if ReLimiter caps instead.\n"
@@ -231,6 +236,7 @@ namespace adlss
 			else if (key == "motion_blur_amount") c.motion_blur_amount = std::max(0, std::min(100, ival));
 			else if (key == "frame_gen") c.frame_gen = parse_frame_gen(val);
 			else if (key == "fg_method") { const std::string v = lower(val); c.fg_method = v == "dlss" ? fg_choice::dlss : v == "fsr" ? fg_choice::fsr : fg_choice::automatic; }
+			else if (key == "fg_preload") c.fg_preload = lower(val) == "off" || val == "0" ? std::string() : val;
 			else if (key == "fg_hudless") c.fg_hudless = ival != 0;
 			else if (key == "fg_load_always") c.fg_load_always = ival != 0;
 			else if (key == "fps_limit") c.fps_limit = lower(val) == "auto" ? -1 : std::max(0, std::min(1000, ival));

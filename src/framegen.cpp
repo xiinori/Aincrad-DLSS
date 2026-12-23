@@ -21,6 +21,7 @@
 //  - Streamline is only started if frame generation was on when the game launched; turning it
 //    off later is live, turning it on needs a restart.
 #include "framegen.hpp"
+#include "diag.hpp"
 #include "fsr_framegen.hpp"
 #include "swap_proxy.hpp"
 #include "config.hpp"
@@ -729,6 +730,52 @@ namespace adlss
 
 		bool g_sl_inited = false;
 
+		// fg_preload: a DLL next to the game's exe that has to be in place before Streamline checks the card.
+		// Streamline makes that check inside slInit, right after it loads nvapi64.dll.
+		void preload_before_streamline()
+		{
+			const std::string name = config_get().fg_preload;
+			if (name.empty())
+				return;
+			const std::string ext = name.size() > 4 ? name.substr(name.size() - 4) : std::string();
+			if (_stricmp(ext.c_str(), ".dll") != 0 || name.find_first_of("\\/:") != std::string::npos)
+			{
+				logf("fg_preload: \"%s\" isn't a DLL file name, ignored", name.c_str());
+				return;
+			}
+			wchar_t exe[MAX_PATH] = {};
+			GetModuleFileNameW(nullptr, exe, MAX_PATH);
+			std::wstring path(exe);
+			path.erase(path.find_last_of(L"\\/") + 1);
+			path.append(name.begin(), name.end());
+
+			const bool nvapi_before = GetModuleHandleW(L"nvapi64.dll") != nullptr;
+			const bool loaded_before = GetModuleHandleW(path.c_str()) != nullptr;
+			const HMODULE mod = LoadLibraryW(path.c_str());
+			const DWORD error = mod == nullptr ? GetLastError() : 0;
+			if (mod == nullptr)
+				logf("fg_preload: couldn't load %s (error %lu)", name.c_str(), error);
+			else
+				logf("fg_preload: %s %s (nvapi64.dll was %s)", name.c_str(), loaded_before ? "was already loaded" : "loaded before Streamline",
+					nvapi_before ? "already loaded" : "not loaded yet");
+		}
+
+		std::string unsupported_reason(sl::Result r, ID3D12Device *device)
+		{
+			const std::string driver = gpu_describe(device).driver;
+			switch (r)
+			{
+			case sl::Result::eErrorDriverOutOfDate: return "your NVIDIA driver" + (driver.empty() ? std::string() : " (" + driver + ")") + " is too old";
+			case sl::Result::eErrorOSOutOfDate: return "this version of Windows is too old";
+			case sl::Result::eErrorOSDisabledHWS: return "turn on Hardware-accelerated GPU scheduling in Windows' graphics settings, then restart the PC";
+			case sl::Result::eErrorNoSupportedAdapterFound:
+			case sl::Result::eErrorAdapterNotSupported: return "needs an RTX 40 or 50 series card";
+			default: break;
+			}
+			const dll_check dll = check_framegen_dll(module_dir());
+			return dll.what != dll_check::state::ok ? dll.problem : "needs an RTX 40/50, a recent driver and Hardware-accelerated GPU scheduling on";
+		}
+
 		bool init_streamline(ID3D12Device *device, std::string &error)
 		{
 			static std::wstring dir;
@@ -738,6 +785,7 @@ namespace adlss
 				return error = "streamline\\sl.interposer.dll is missing next to the game", false;
 			if (!sl::security::verifyEmbeddedSignature(interposer.c_str()))
 				return error = "sl.interposer.dll isn't signed by NVIDIA", false;
+			preload_before_streamline();
 			g_sl.mod = LoadLibraryW(interposer.c_str());
 			if (!g_sl.mod || !proc(g_sl.init, "slInit") || !proc(g_sl.shutdown, "slShutdown") || !proc(g_sl.is_supported, "slIsFeatureSupported") ||
 				!proc(g_sl.set_tag, "slSetTagForFrame") || !proc(g_sl.set_constants, "slSetConstants") || !proc(g_sl.get_feature_function, "slGetFeatureFunction") ||
@@ -773,7 +821,7 @@ namespace adlss
 			adapter.deviceLUIDSizeInBytes = sizeof(luid);
 			r = g_sl.is_supported(sl::kFeatureDLSS_G, adapter);
 			if (r != sl::Result::eOk)
-				return error = "DLSS Frame Generation not supported (" + std::to_string(int(r)) + "): needs an RTX 40/50, a recent driver and Hardware-accelerated GPU scheduling on", false;
+				return error = "DLSS Frame Generation not supported (" + std::to_string(int(r)) + "): " + unsupported_reason(r, device), false;
 
 			if (!proc(g_sl.free_resources, "slFreeResources"))
 				g_sl.free_resources = nullptr;
@@ -809,7 +857,7 @@ namespace adlss
 			const HRESULT hr = queue->GetDevice(IID_PPV_ARGS(&device));
 			queue->Release();
 			std::string err;
-			const uint32_t vendor = device != nullptr ? gpu_vendor(device) : 0;
+			const uint32_t vendor = device != nullptr ? gpu_describe(device).vendor : 0;
 			if (FAILED(hr) || device == nullptr)
 				err = "couldn't get the swap chain's device";
 			else if (vendor != 0 && vendor != k_vendor_nvidia)
@@ -1100,7 +1148,7 @@ namespace adlss
 			ID3D12Device *device = nullptr;
 			// AMD and Intel cards only have FSR: no stand-in, which costs one copy of the screen per frame
 			const bool nvidia = SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&device))) || SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&device))) ?
-				gpu_vendor(device) == k_vendor_nvidia : false;
+				gpu_describe(device).vendor == k_vendor_nvidia : false;
 			if (device)
 				device->Release();
 			const bool both = k_live_switch && nvidia && !g_dlss_failed && fsr_framegen::available(module_dir(), err);

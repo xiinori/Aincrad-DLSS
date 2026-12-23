@@ -1,6 +1,7 @@
 #include "dlss.hpp"
 #include "framegen.hpp"
 #include "status.hpp"
+#include "diag.hpp"
 #include "shader_prep.h"
 #include "shader_finalize.h"
 
@@ -109,6 +110,49 @@ namespace adlss
 		return ensure_ready(dev, cfg);   // now pick the upscaler
 	}
 
+	// One value from NGX's capability list: "1", or "? (0xBAD...)" when it can't be read
+	static std::string read_capability(NVSDK_NGX_Parameter *caps, const char *name, int &value, bool &ok)
+	{
+		const NVSDK_NGX_Result r = NVSDK_NGX_Parameter_GetI(caps, name, &value);
+		ok = NVSDK_NGX_SUCCEED(r);
+		return ok ? std::to_string(value) : std::string("? (") + ngx_result_str(r) + ")";
+	}
+
+	// Asks NGX what DLSS needs. Only used after DLSS was refused, to say why.
+	static void check_requirements(ID3D12Device *d3d, const NVSDK_NGX_FeatureCommonInfo &info, dlss_refusal &why)
+	{
+		IDXGIFactory4 *factory = nullptr;
+		IDXGIAdapter1 *adapter = nullptr;
+		if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+		{
+			NVSDK_NGX_FeatureDiscoveryInfo di = {};
+			di.SDKVersion = NVSDK_NGX_Version_API;
+			di.FeatureID = NVSDK_NGX_Feature_SuperSampling;
+			di.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Project_Id;
+			di.Identifier.v.ProjectDesc.ProjectId = k_project_id;
+			di.Identifier.v.ProjectDesc.EngineType = NVSDK_NGX_ENGINE_TYPE_UNREAL;
+			di.Identifier.v.ProjectDesc.EngineVersion = "5.3";
+			di.ApplicationDataPath = module_dir().c_str();
+			di.FeatureInfo = &info;
+			NVSDK_NGX_FeatureRequirement need = {};
+			const NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetFeatureRequirements(adapter, &di, &need);
+			need.MinOSVersion[sizeof(need.MinOSVersion) - 1] = 0;
+			const unsigned bits = static_cast<unsigned>(need.FeatureSupported);
+			// 1 = check not present, 2 = driver, 4 = card, 8 = Windows, 16 = not implemented
+			logf("DLSS requirements: %s, unsupported because 0x%X%s%s%s, needs card architecture 0x%X and Windows %s", ngx_result_str(r), bits,
+				(bits & NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported) ? " driver" : "", (bits & NVSDK_NGX_FeatureSupportResult_AdapterUnsupported) ? " card" : "",
+				(bits & NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported) ? " Windows" : "", need.MinHWArchitecture, need.MinOSVersion);
+			if (NVSDK_NGX_SUCCEED(r))
+			{
+				why.needs_driver |= (bits & NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported) != 0;
+				why.card_unsupported = (bits & NVSDK_NGX_FeatureSupportResult_AdapterUnsupported) != 0;
+				why.windows_unsupported = (bits & NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported) != 0;
+			}
+		}
+		safe_release(adapter);
+		safe_release(factory);
+	}
+
 	// Starts NVIDIA NGX and checks that DLSS runs on this graphics card. Tried once.
 	bool dlss_engine::start_ngx()
 	{
@@ -116,10 +160,9 @@ namespace adlss
 			return _ngx_ready;
 		_ngx_tried = true;
 
-		std::string gpu;
-		const uint32_t vendor = gpu_vendor(_d3d, &gpu);
-		logf("graphics card: %s (vendor 0x%04X)", gpu.c_str(), vendor);
-		if (vendor != 0 && vendor != k_vendor_nvidia)
+		dlss_refusal why;
+		why.gpu = gpu_describe(_d3d);
+		if (why.gpu.vendor != 0 && why.gpu.vendor != k_vendor_nvidia)
 		{
 			_ngx_problem = "DLSS needs an NVIDIA RTX card";
 			return false;
@@ -135,36 +178,63 @@ namespace adlss
 		info.LoggingInfo.MinimumLoggingLevel = config_get().debug_log ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
 		info.LoggingInfo.DisableOtherLoggingSinks = true;
 
+		const auto refused = [&](NVSDK_NGX_Result code, bool have_code) {
+			if (have_code && NVSDK_NGX_FAILED(code))
+			{
+				why.code = ngx_result_str(code);
+				why.out_of_date = code == NVSDK_NGX_Result_FAIL_OutOfDate;
+			}
+			check_requirements(_d3d, info, why);
+			why.dll = check_dlss_dll(dir);
+			_ngx_problem = explain_dlss_refusal(why, _ngx_can_fix);
+			logf("DLSS can't start: %s", _ngx_problem.c_str());
+			return false;
+		};
+
 		NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_UNREAL, "5.3", dir.c_str(), _d3d, &info, NVSDK_NGX_Version_API);
 		logf("NGX init: %s", ngx_result_str(r));
 		if (NVSDK_NGX_FAILED(r))
-		{
-			_ngx_problem = "NVIDIA NGX did not start";
-			return false;
-		}
+			return refused(r, true);
 		_ngx_initialized = true;
 
 		NVSDK_NGX_Parameter *caps = nullptr;
 		r = NVSDK_NGX_D3D12_GetCapabilityParameters(&caps);
-		int available = 0, needs_driver = 0;
-		if (NVSDK_NGX_SUCCEED(r) && caps != nullptr)
+		if (NVSDK_NGX_FAILED(r) || caps == nullptr)
 		{
-			NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
-			NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
-			NVSDK_NGX_D3D12_DestroyParameters(caps);
+			logf("NGX GetCapabilityParameters: %s", ngx_result_str(r));
+			return refused(r, true);
 		}
-		logf("DLSS available=%d needs_updated_driver=%d", available, needs_driver);
-		if (!available)
+		int available = 0, needs_driver = 0, init_result = 0, major = 0, minor = 0;
+		bool have_available, have_needs, have_init, have_major, have_minor;
+		const std::string available_text = read_capability(caps, NVSDK_NGX_Parameter_SuperSampling_Available, available, have_available);
+		const std::string needs_text = read_capability(caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, needs_driver, have_needs);
+		std::string init_text = read_capability(caps, NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, init_result, have_init);
+		read_capability(caps, NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor, major, have_major);
+		read_capability(caps, NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMinor, minor, have_minor);
+		NVSDK_NGX_D3D12_DestroyParameters(caps);
+		const NVSDK_NGX_Result init_code = static_cast<NVSDK_NGX_Result>(init_result);
+		if (have_init)
+			init_text = ngx_result_str(init_code);
+		if (have_major && have_minor && major > 0)
 		{
-			_ngx_problem = needs_driver ? "DLSS needs a newer NVIDIA driver" : "DLSS needs an RTX card and nvngx_dlss.dll next to the game's exe";
-			return false;
+			char buf[32];
+			snprintf(buf, sizeof(buf), "%d.%02d", major, minor);
+			why.min_driver = buf;
+		}
+		logf("DLSS available=%s needs_updated_driver=%s init_result=%s min_driver=%s", available_text.c_str(), needs_text.c_str(), init_text.c_str(),
+			why.min_driver.empty() ? "?" : why.min_driver.c_str());
+		if (!have_available || !available)
+		{
+			why.needs_driver = have_needs && needs_driver != 0;
+			return refused(init_code, have_init);
 		}
 
 		r = NVSDK_NGX_D3D12_AllocateParameters(&_params);
 		if (NVSDK_NGX_FAILED(r) || _params == nullptr)
 		{
 			logf("NGX AllocateParameters: %s", ngx_result_str(r));
-			_ngx_problem = "NVIDIA NGX did not start";
+			_ngx_problem = std::string("NVIDIA NGX did not start: ") + ngx_result_str(r);
+			_ngx_can_fix = true;
 			return false;
 		}
 
@@ -179,7 +249,8 @@ namespace adlss
 		{
 			if (start_ngx())
 				return backend::dlss;
-			if (cfg.upscaler == upscaler_choice::dlss)
+			// On Automatic, FSR is the normal choice for cards without DLSS: only mention what can be fixed
+			if (cfg.upscaler == upscaler_choice::dlss || _ngx_can_fix)
 				_note = _ngx_problem;
 			if (_fsr.ensure_loaded(_d3d, module_dir()) && !_fsr.gave_up())
 				return backend::fsr;
@@ -193,28 +264,6 @@ namespace adlss
 			return backend::dlss;
 		_note += ". " + _ngx_problem;
 		return backend::none;
-	}
-
-	uint32_t gpu_vendor(ID3D12Device *device, std::string *name)
-	{
-		uint32_t vendor = 0;
-		IDXGIFactory4 *factory = nullptr;
-		if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-		{
-			IDXGIAdapter1 *adapter = nullptr;
-			DXGI_ADAPTER_DESC1 desc = {};
-			if (SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc1(&desc)))
-			{
-				vendor = desc.VendorId;
-				char text[256] = {};
-				WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, text, sizeof(text) - 1, nullptr, nullptr);
-				if (name != nullptr)
-					*name = text;
-			}
-			safe_release(adapter);
-			safe_release(factory);
-		}
-		return vendor;
 	}
 
 	bool dlss_engine::create_pipelines()
@@ -602,11 +651,14 @@ namespace adlss
 		cp.InEnableOutputSubrects = false;
 
 		const NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(cl, 1, 1, &_feature, _params, &cp);
-		logf("create DLSS: render %ux%u -> output %ux%u (ratio %.3f, quality mode %d, preset %d, flags 0x%X): %s",
+		if (NVSDK_NGX_SUCCEED(r) || log_gate("create_failed", 5, 600))
+			logf("create DLSS: render %ux%u -> output %ux%u (ratio %.3f, quality mode %d, preset %d, flags 0x%X): %s",
 			render.x, render.y, output.x, output.y, ratio, static_cast<int>(cp.Feature.InPerfQualityValue), cfg.render_preset, flags, ngx_result_str(r));
 		if (NVSDK_NGX_FAILED(r))
 		{
 			_feature = nullptr;
+			const std::string code = ngx_result_str(r);
+			status_update([&](status &s) { s.problem = "DLSS is available but didn't start at this resolution. NVIDIA's code: " + code; });
 			return false;
 		}
 		_feature_render = render;
@@ -645,7 +697,12 @@ namespace adlss
 		const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(cl, _feature, _params, &ep);
 		const bool ok = NVSDK_NGX_SUCCEED(r);
 		++_evaluations;
-		if (!ok || log_gate("evaluate", 5, 1200))
+		if (!ok)
+		{
+			const std::string code = ngx_result_str(r);
+			status_update([&](status &s) { s.problem = "DLSS started but failed on a frame. NVIDIA's code: " + code; });
+		}
+		if ((!ok && log_gate("evaluate_failed", 5, 600)) || log_gate("evaluate", 5, 1200))
 			logf("evaluate #%llu: %s render %ux%u at (%u,%u) of %ux%u -> %ux%u, jitter (%+.4f, %+.4f), mv scale (%.1f, %.1f), reset %d, depth %s",
 				static_cast<unsigned long long>(_evaluations), ngx_result_str(r), _last.view_size.x, _last.view_size.y, _last.view_min.x, _last.view_min.y,
 				_last.extent.x, _last.extent.y, out.out_size.x, out.out_size.y, ep.InJitterOffsetX, ep.InJitterOffsetY, ep.InMVScaleX, ep.InMVScaleY,

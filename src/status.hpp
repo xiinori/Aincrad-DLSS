@@ -22,6 +22,7 @@ namespace adlss
 		int preset = 0;
 		uint64_t evaluations = 0;
 		std::string problem;             // last reason TSR had to run instead
+		std::string script_problem;      // the UE4SS script isn't running, or is another version
 	};
 
 	status status_get();

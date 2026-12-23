@@ -102,6 +102,7 @@ namespace adlss
 		bool _failed = false;
 		bool _ngx_tried = false, _ngx_initialized = false, _ngx_ready = false;
 		std::string _ngx_problem;
+		bool _ngx_can_fix = false;   // the player can do something about it (not a card that can't run DLSS)
 		backend _backend = backend::none;
 		std::string _note;
 		fsr_upscaler _fsr;
