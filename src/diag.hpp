@@ -19,6 +19,7 @@ namespace adlss
 		enum class state { ok, missing, misplaced, misnamed, broken } what = state::missing;
 		std::string version;      // file version, "" = the file doesn't say
 		std::string problem;      // for the player, empty when ok
+		bool in_streamline = false;   // nvngx_dlss.dll only: used from Win64\streamline, it isn't next to the exe
 	};
 	// win64 = the folder of the game's exe, with trailing backslash
 	dll_check check_dlss_dll(const std::wstring &win64);

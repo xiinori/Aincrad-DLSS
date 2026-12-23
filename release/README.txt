@@ -1,4 +1,4 @@
-Aincrad DLSS 0.21.1
+Aincrad DLSS 0.21.2
 =================
 
 Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works
@@ -73,6 +73,18 @@ switching between 2x, 3x, 4x and Dynamic works live. "Frame generation type", "K
 generated frames" and "Keep frame generation loaded while it's off" (under Advanced) take effect after a
 restart. That last one lets you turn Frame Generation on without a restart, but lowers your frame rate
 while Frame Generation is off. If you play with Frame Generation on, it makes no difference.
+
+
+DLSS FRAME GENERATION ON RTX 20 AND 30 CARDS (EXPERIMENTAL)
+-----------------------------------------------------------
+This needs dlssg_for_sm86, a separate project that isn't included: https://github.com/sdli1995/dlssg_for_sm86
+It's off by default. One RTX 30 player has reported that it works; RTX 20 cards are untested with this mod.
+1. You need both NVIDIA DLLs, driver 580 or newer, and Hardware-accelerated GPU scheduling turned on.
+2. Put version.dll, dlssg_sm86.ini and the dlssg_sm86 folder in Win64, next to the game's exe.
+3. In AincradDLSS.ini, change fg_preload=off to fg_preload=version.dll. Add the line if it isn't there.
+4. Set the Frame Generation type to Automatic or DLSS and Frame Generation to 2x, then restart the game.
+If version.dll doesn't load, use winmm.dll or dbghelp.dll from its alternatives folder instead and put that
+name in fg_preload. Don't use its dxgi.dll: that name is ReShade's.
 
 
 KNOWN CONFLICTS

@@ -171,10 +171,13 @@ namespace adlss
 
 		// ---- NGX ------------------------------------------------------------------------------
 		const std::wstring &dir = module_dir();
-		const wchar_t *paths[] = { dir.c_str() };
+		// nvngx_dlss.dll belongs next to the exe. When it's only in the streamline folder, where players also put
+		// nvngx_dlssg.dll, let NGX look there too. (With DLSS frame generation on, framegen.cpp already did.)
+		static const std::wstring streamline = dir + L"streamline\\";
+		const wchar_t *paths[] = { dir.c_str(), streamline.c_str() };
 		NVSDK_NGX_FeatureCommonInfo info = {};
 		info.PathListInfo.Path = paths;
-		info.PathListInfo.Length = 1;
+		info.PathListInfo.Length = check_dlss_dll(dir).in_streamline ? 2 : 1;
 		info.LoggingInfo.LoggingCallback = ngx_log_callback;
 		info.LoggingInfo.MinimumLoggingLevel = config_get().debug_log ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
 		info.LoggingInfo.DisableOtherLoggingSinks = true;

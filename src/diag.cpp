@@ -254,8 +254,16 @@ namespace adlss
 
 	dll_check check_dlss_dll(const std::wstring &win64)
 	{
-		return check_dll(win64, L"nvngx_dlss.dll", { L"", "Win64, next to the game's exe" }, {
-			{ L"streamline\\", "the streamline folder" }, { L"fsr\\", "the fsr folder" }, { L"ue4ss\\", "the ue4ss folder" },
+		// The streamline folder works too (dlss.cpp), but only without a copy next to the exe
+		const wchar_t *const file = L"nvngx_dlss.dll";
+		if (!is_file(win64 + file) && is_file(win64 + L"streamline\\" + file))
+		{
+			dll_check c = check_dll(win64, file, { L"streamline\\", "Win64\\streamline" }, {});
+			c.in_streamline = true;
+			return c;
+		}
+		return check_dll(win64, file, { L"", "Win64, next to the game's exe" }, {
+			{ L"fsr\\", "the fsr folder" }, { L"ue4ss\\", "the ue4ss folder" },
 			{ L"ue4ss\\Mods\\AincradDLSS\\", "ue4ss\\Mods\\AincradDLSS" }, { L"AincradDLSS_docs\\", "the AincradDLSS_docs folder" },
 			{ L"lib\\Windows_x86_64\\rel\\", "lib\\Windows_x86_64\\rel" }, { L"..\\", "the Binaries folder" },
 			{ L"..\\..\\", "the inner EchoesofAincrad folder" }, { L"..\\..\\..\\", "the game's main folder" } });
@@ -319,7 +327,7 @@ namespace adlss
 			gpu.driver.empty() ? "unknown" : gpu.driver.c_str(), gpu.driver != gpu.driver_raw ? (" (" + gpu.driver_raw + ")").c_str() : "");
 
 		const dll_check dlss = check_dlss_dll(dir), fg = check_framegen_dll(dir);
-		logf("setup: DLSS: %s", dlss.what == dll_check::state::ok ? ("nvngx_dlss.dll " + version_or_unknown(dlss.version)).c_str() : dlss.problem.c_str());
+		logf("setup: DLSS: %s", dlss.what == dll_check::state::ok ? ("nvngx_dlss.dll " + version_or_unknown(dlss.version) + (dlss.in_streamline ? ", in the streamline folder" : "")).c_str() : dlss.problem.c_str());
 		const std::wstring interposer = dir + L"streamline\\sl.interposer.dll";
 		logf("setup: DLSS Frame Generation: %s; Streamline %s", fg.what == dll_check::state::ok ? ("nvngx_dlssg.dll " + version_or_unknown(fg.version)).c_str() : fg.problem.c_str(),
 			is_file(interposer) ? version_or_unknown(file_version(interposer)).c_str() : "is missing from Win64\\streamline");

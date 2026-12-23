@@ -14,6 +14,12 @@ cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DNDEBUG /DUNICODE /D_UNICODE /D_CRT_SEC
    test\ngx_streamline_test.cpp src\diag.cpp src\fsr.cpp /Fo"%T%\\" /Fe:"%T%\ngx_streamline_test.exe" /link third_party\ngx\lib\nvsdk_ngx_s.lib d3d12.lib dxgi.lib user32.lib advapi32.lib || exit /b 1
 copy /y third_party\streamline\bin\*.dll "%T%\win64\streamline\" >nul
 copy /y "%~1" "%T%\win64\nvngx_dlss.dll" >nul
+rem The same with nvngx_dlss.dll only in the streamline folder, and nowhere
+if not exist "%T%\win64sl\streamline" mkdir "%T%\win64sl\streamline"
+copy /y third_party\streamline\bin\*.dll "%T%\win64sl\streamline\" >nul
+copy /y "%~1" "%T%\win64sl\streamline\nvngx_dlss.dll" >nul
+if not exist "%T%\win64no\streamline" mkdir "%T%\win64no\streamline"
+copy /y third_party\streamline\bin\*.dll "%T%\win64no\streamline\" >nul
 for %%m in (none old new) do (
   echo.
   echo ==== %%m ====
@@ -27,4 +33,9 @@ for %%m in (none old new) do (
   echo.
   echo ==== %%m, empty ProgramData ====
   "%T%\ngx_streamline_test.exe" "%T%\win64" %%m
+)
+for %%d in (win64sl win64no) do for %%m in (none new) do (
+  echo.
+  echo ==== %%d, %%m, empty ProgramData ====
+  "%T%\ngx_streamline_test.exe" "%T%\%%d" %%m
 )

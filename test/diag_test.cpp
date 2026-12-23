@@ -85,7 +85,10 @@ int wmain(int argc, wchar_t **argv)
 	expect("missing", check().problem, "is missing. Put it in Win64");
 	expect("frame gen in the wrong folder", check_framegen_dll(g_dir).problem, "Move it from Win64 to Win64\\streamline");
 	CopyFileW(real.c_str(), (g_dir + L"streamline\\nvngx_dlss.dll").c_str(), FALSE);
-	expect("in streamline", check().problem, "Move it from the streamline folder");
+	expect("in streamline", check().problem, "");
+	expect("in streamline is noticed", check().in_streamline ? "yes" : "no", "yes");
+	write_file(g_dir + L"streamline\\nvngx_dlss.dll", "x", 1);
+	expect("damaged in streamline", check().problem, "isn't a 64-bit DLL (1 bytes)");
 	DeleteFileW((g_dir + L"streamline\\nvngx_dlss.dll").c_str());
 	CopyFileW(real.c_str(), (root + L"nvngx_dlss.dll").c_str(), FALSE);
 	expect("in the main folder", check().problem, "Move it from the game's main folder");
@@ -100,6 +103,7 @@ int wmain(int argc, wchar_t **argv)
 	expect("web page", check().problem, "isn't a 64-bit DLL (37 bytes)");
 	CopyFileW(real.c_str(), dlss.c_str(), FALSE);
 	expect("good file", check().problem, "");
+	expect("next to the exe comes first", check().in_streamline ? "yes" : "no", "no");
 	expect("good file's version", check().version, ".");
 	{
 		HANDLE f = CreateFileW(dlss.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
