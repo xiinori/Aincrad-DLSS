@@ -1,0 +1,120 @@
+Third-party notices for Aincrad DLSS
+
+1. DoubleExposureDLSS / ReunionDLSS (https://github.com/GreatDanish1026/DoubleExposureDLSS)
+   The frame generation method in src/framegen.cpp (Streamline manual hooking through the DXGI
+   factory, frame markers, tagging at submission) and its matrix helpers are adapted from it.
+
+   MIT License
+   
+   Copyright (c) 2026 Scott Dinwiddie
+   
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+   
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+   
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. NVIDIA Streamline SDK 2.14.16 (third_party/streamline), redistributed unmodified:
+
+   /*
+   * Copyright (c) 2023 NVIDIA CORPORATION. All rights reserved
+   *
+   * Permission is hereby granted, free of charge, to any person obtaining a copy
+   * of this software and associated documentation files (the "Software"), to deal
+   * in the Software without restriction, including without limitation the rights
+   * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   * copies of the Software, and to permit persons to whom the Software is
+   * furnished to do so, subject to the following conditions:
+   *
+   * The above copyright notice and this permission notice shall be included in all
+   * copies or substantial portions of the Software.
+   *
+   * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   * SOFTWARE.
+   */
+   
+   /*
+   *  NSight Perf SDK License, Version 2023.3
+   *  Please see the file included in this package
+   *  "NVIDIA Nsight Perf SDK License (28Sept2022).pdf" for licensing details
+   *  of the NSight Perf SDK.
+   *  NSight Perf SDK ver 2023.3 can be downloaded from here:
+   *  https://developer.nvidia.com/gameworksdownload#?dn=nsight-perf-sdk-2023-3
+   *  The Streamline files covered by the NSight Perf SDK License are:
+   *  sl_nvperf.h
+   *  sl_nvperf.dll
+   */
+   (sl_nvperf.dll is not used by Aincrad DLSS and is not included.)
+
+3. NVIDIA NGX SDK / DLSS SDK 310.9.16 (nvsdk_ngx_s.lib, built into AincradDLSS.addon64 as object code)
+   Distributed under the NVIDIA RTX SDKs License. Copyright NVIDIA Corporation. All rights reserved.
+   The conditions passed on to you are in LICENSE.txt, section "NVIDIA components".
+   This software contains source code provided by NVIDIA Corporation.
+
+4. ReShade add-on API headers (https://github.com/crosire/reshade), used to build AincradDLSS.addon64
+
+   Copyright 2014 Patrick Mours. All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without modification, are permitted
+   provided that the following conditions are met:
+
+     * Redistributions of source code must retain the above copyright notice, this list of
+       conditions and the following disclaimer.
+     * Redistributions in binary form must reproduce the above copyright notice, this list of
+       conditions and the following disclaimer in the documentation and/or other materials provided
+       with the distribution.
+     * Neither the name of the copyright holder nor the names of its contributors may be used to
+       endorse or promote products derived from this software without specific prior written
+       permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+   IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+   FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+   CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+   IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+   OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+5. Dear ImGui headers (https://github.com/ocornut/imgui), used for the ReShade menu tab
+
+   The MIT License (MIT)
+
+   Copyright (c) 2014-2025 Omar Cornut
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+   associated documentation files (the "Software"), to deal in the Software without restriction,
+   including without limitation the rights to use, copy, modify, merge, publish, distribute,
+   sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all copies or
+   substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+   NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+   OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+6. AMD FSR SDK 2.4.0 (https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+   amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll and
+   amd_fidelityfx_framegeneration_dx12.dll are redistributed unmodified, in binary form, under the licence in LICENSE-AMD-FSR.txt. The API headers used to build the add-on
+   are Copyright (C) 2026 Advanced Micro Devices, Inc., MIT licence.

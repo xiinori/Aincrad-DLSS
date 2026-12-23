@@ -1,0 +1,61 @@
+Files Aincrad DLSS needs that are NOT included in this package
+==============================================================
+
+These belong to other people, and their licences don't let this package include them, or they
+have to be installed with their own installer. Get each one from its official source below.
+
+
+1. ReShade with full add-on support  (required)
+   Get it from:  https://reshade.me
+     Download "ReShade with full add-on support" (6.8 or newer; not the plain version).
+   Install:  run the ReShade installer, pick
+     ...\Echoes of Aincrad\EchoesofAincrad\Binaries\Win64\EchoesofAincrad-Win64-Shipping.exe
+     and choose "Microsoft DirectX 10/11/12". Effect packages are optional; skip them if you only
+     want DLSS.
+   Why not included: ReShade must be installed through its own installer (it sets up dxgi.dll and
+     ReShade.ini for your system), and the add-on build is distributed by its author on reshade.me.
+
+2. UE4SS for Echoes of Aincrad  (required: render scale, mip bias, motion blur, judder fixes,
+   frame rate cap)
+   Get it from:  https://www.nexusmods.com/echoesofaincrad/mods/7   ("UE4SS" by eluwave)
+     A free Nexus Mods account is needed to download.
+   Install:  put the "ue4ss" folder and dwmapi.dll into
+     ...\Echoes of Aincrad\EchoesofAincrad\Binaries\Win64
+   Why not included: it is a modified UE4SS with game-specific signatures, and its author does not
+     allow re-uploading it. (Plain UE4SS from https://github.com/UE4SS-RE/RE-UE4SS does not find
+     the game's engine data on its own.)
+
+3. nvngx_dlss.dll - NVIDIA DLSS Super Resolution  (only for DLSS on NVIDIA RTX cards; FSR needs nothing extra)
+   Get it from NVIDIA's official DLSS SDK on GitHub:  https://github.com/NVIDIA/DLSS
+     Download the repository (Code > Download ZIP, or the latest release) and take
+     lib\Windows_x86_64\rel\nvngx_dlss.dll
+     Version 310 or newer is needed for preset K (the transformer model).
+   Put it in:  ...\EchoesofAincrad\Binaries\Win64
+   Why not included: it is covered by the NVIDIA RTX SDKs licence, which only allows it to be
+     redistributed under conditions an individual mod release can't meet. Downloading it yourself
+     from NVIDIA means you receive it straight from NVIDIA under their terms.
+
+4. nvngx_dlssg.dll - NVIDIA DLSS Frame Generation  (only for DLSS Frame Generation on RTX 40/50 cards)
+   Get it from either official NVIDIA source:
+     - the same DLSS SDK download as above:  lib\Windows_x86_64\rel\nvngx_dlssg.dll
+     - or the NVIDIA Streamline SDK release:  https://github.com/NVIDIA-RTX/Streamline/releases
+       (file bin\x64\nvngx_dlssg.dll inside the SDK zip)
+   Put it in:  ...\EchoesofAincrad\Binaries\Win64\streamline
+   Why not included: same NVIDIA RTX SDKs licence as nvngx_dlss.dll.
+
+Tip: if you use the NVIDIA app's "DLSS Override" for model presets, the driver can swap in a
+newer DLSS model at run time. The DLL files above still have to be present.
+
+
+What IS included, and why it may be shared
+------------------------------------------
+- AincradDLSS.addon64 and the UE4SS script (ue4ss\Mods\AincradDLSS): this mod.
+  The add-on contains NVIDIA's NGX SDK loader library, built in as object code. That is how
+  NVIDIA's licence permits it to be shipped (inside an application that adds substantial
+  functionality of its own), and its terms are passed on in LICENSE.txt.
+- streamline\sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll:
+  NVIDIA Streamline 2.14.16, unmodified, released by NVIDIA under the MIT licence
+  (see THIRD_PARTY_NOTICES.txt).
+- fsr\amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll and
+  amd_fidelityfx_framegeneration_dx12.dll: AMD FSR SDK 2.4.0, unmodified and signed by AMD. AMD's licence allows redistributing them in binary form
+  (see LICENSE-AMD-FSR.txt).

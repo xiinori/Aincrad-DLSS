@@ -1,0 +1,106 @@
+Aincrad DLSS 0.19
+=================
+
+Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works
+on NVIDIA RTX, NVIDIA GTX, AMD Radeon and Intel graphics cards. It also adds frame generation with the
+HUD kept out of generated frames: DLSS (2x/3x/4x/dynamic) on RTX 40/50 cards, FSR (2x) on others.
+Also fixes the game's camera judder above 60 FPS, and adds sharpening, texture mip bias and
+motion blur controls.
+
+It is a ReShade add-on plus a small UE4SS script. Everything is set from the ReShade menu.
+
+
+REQUIREMENTS
+------------
+- A DirectX 12 graphics card. What you get depends on the card:
+    NVIDIA RTX                          DLSS (or FSR 3.1 if you prefer)
+    AMD Radeon RX 6000, 7000, 9000      FSR 4
+    NVIDIA GTX, older AMD, Intel        FSR 3.1
+  FSR was developed on an RTX card. AMD, GTX and Intel cards have not been tested yet: please
+  report how it runs and attach the log.
+  DLSS Frame Generation needs an RTX 40 or 50 series card. FSR Frame Generation is meant for
+  Radeon RX 5000 or newer and similar cards, at 60 FPS or more before frame generation.
+- Windows 10/11, with "Hardware-accelerated GPU scheduling" turned on for DLSS Frame Generation
+  (Settings > System > Display > Graphics > Change default graphics settings).
+- A recent graphics driver.
+- These downloads, which can't be included in this package (see REQUIRED_DOWNLOADS.txt):
+    1. ReShade with full add-on support
+    2. UE4SS for Echoes of Aincrad
+    3. nvngx_dlss.dll (DLSS Super Resolution) from NVIDIA, only for DLSS on RTX cards
+    4. nvngx_dlssg.dll (DLSS Frame Generation) from NVIDIA, only for DLSS Frame Generation
+
+
+INSTALL
+-------
+1. Install ReShade with full add-on support into the game (see REQUIRED_DOWNLOADS.txt).
+   Pick EchoesofAincrad\Binaries\Win64\EchoesofAincrad-Win64-Shipping.exe and DirectX 10/11/12.
+2. Install UE4SS for Echoes of Aincrad (see REQUIRED_DOWNLOADS.txt).
+3. Close the game. Open the zip's Game folder and copy the EchoesofAincrad folder into your
+   "Echoes of Aincrad" game folder, which already has a folder with that name (Steam: right-click
+   the game > Manage > Browse local files). Let Windows merge the folders. The mod is in the right
+   place if this file exists:
+     EchoesofAincrad\Binaries\Win64\AincradDLSS.addon64
+4. RTX cards only: put nvngx_dlss.dll in EchoesofAincrad\Binaries\Win64 and, for DLSS Frame
+   Generation, nvngx_dlssg.dll in EchoesofAincrad\Binaries\Win64\streamline.
+
+To update, copy the new version the same way and replace the files. Your settings are kept.
+
+In game, set Anti-Aliasing to TSR. The mod needs TSR running, and Anti-Aliasing Level 0 turns TSR off,
+so with UE4SS installed the mod sets the level to 3 at every start (changing it in the game's menu
+then does nothing). Without UE4SS, set the level to 1, 2 or 3 yourself.
+
+
+USE
+---
+Press Home in game to open ReShade and pick the "Aincrad DLSS" tab. It shows which
+upscaler is running (green) and has every setting:
+- Upscaler: Automatic (DLSS on RTX cards, FSR on everything else), DLSS, FSR, or FSR 3.1
+- Render scale (Game setting, DLAA, Quality, Balanced, Performance, Ultra Performance or a custom
+  percentage). "Game setting" is the default: the game renders as much as it does with TSR, normally
+  73% at 1080p, 61% at 1440p and 50% at 4K. Quality (67%) looks sharper at 1440p and 4K but costs
+  frame rate, because the game renders more pixels than it does with TSR.
+- DLSS preset (K, the transformer model, is recommended)
+- Sharpness and texture mip bias (Auto is recommended)
+- Frame generation (Off, 2x, 3x, 4x, Dynamic; FSR does 2x), its type and its frame rate limit
+- Keep the HUD out of generated frames
+- Smooth motion fixes and motion blur
+
+Settings are saved to EchoesofAincrad\Binaries\Win64\AincradDLSS.ini, which the mod creates at the
+first start. You can also edit that file while the game runs.
+
+Frame Generation switches on and off live. "Frame generation type", "Keep the HUD out of
+generated frames" and "Load frame generation at every start" take effect after a restart.
+
+
+KNOWN CONFLICTS
+---------------
+- Other upscaler mods that replace TSR (AMDLSS, OptiScaler, DLSS-enabler mods): remove them.
+- If you use another frame rate limiter (RTSS, ReLimiter, NVIDIA's limiter), set the mod's
+  frame rate limit to Off, or turn the other limiter off. Two limiters fight each other.
+
+
+UNINSTALL
+---------
+Delete these from EchoesofAincrad\Binaries\Win64:
+  AincradDLSS.addon64, AincradDLSS.ini, AincradDLSS.log, AincradDLSS.runtime.txt (if it's there)
+  and the folders AincradDLSS_docs, fsr, streamline and ue4ss\Mods\AincradDLSS
+ReShade, UE4SS and nvngx_dlss.dll are separate; remove them too if you no longer need them.
+
+
+TROUBLESHOOTING
+---------------
+- The mod logs to EchoesofAincrad\Binaries\Win64\AincradDLSS.log. Frame Generation's own log is
+  Win64\streamline\sl.log.
+- DLSS or FSR doesn't start and the menu mentions TSR: check that the game's Anti-Aliasing Level isn't 0.
+- The ReShade menu tab says why DLSS, FSR or Frame Generation isn't running.
+- "Verbose log" in the menu (or debug_log=1 in the ini) writes more detail. Please include the log
+  when you report a problem.
+- Untick "Replace the game's TSR" in the menu to compare with the game's own TSR.
+
+
+CREDITS AND LICENSES
+--------------------
+Made by iinori, with Claude (Anthropic's AI assistant).
+See LICENSE.txt and THIRD_PARTY_NOTICES.txt.
+DLSS and NVIDIA are trademarks of NVIDIA Corporation. AMD, Radeon and FSR are trademarks of Advanced
+Micro Devices, Inc. This mod is not made, sponsored or endorsed by NVIDIA, AMD, Bandai Namco or the makers of Echoes of Aincrad.

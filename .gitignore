@@ -1,0 +1,10 @@
+# Built or downloaded, never committed. NVIDIA's DLSS files must stay out of this repository.
+/build/
+/dist/
+/downloads/
+/third_party/ngx/
+/third_party/streamline/bin/
+/third_party/ffx/bin/
+nvngx*.dll
+*.addon64
+*.log

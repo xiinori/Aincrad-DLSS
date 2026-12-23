@@ -1,0 +1,742 @@
+#include "dlss.hpp"
+#include "framegen.hpp"
+#include "status.hpp"
+#include "shader_prep.h"
+#include "shader_finalize.h"
+
+#include <nvsdk_ngx.h>
+#include <nvsdk_ngx_helpers.h>
+#include <algorithm>
+
+namespace adlss
+{
+	static const char k_project_id[] = "e0935199-9b82-400b-8baf-2ef676037471";
+
+	static const char *ngx_result_str(NVSDK_NGX_Result r)
+	{
+		static thread_local char buf[256];
+		const wchar_t *w = GetNGXResultAsString(r);
+		if (w == nullptr)
+		{
+			snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(r));
+			return buf;
+		}
+		char tmp[200] = {};
+		WideCharToMultiByte(CP_UTF8, 0, w, -1, tmp, sizeof(tmp) - 1, nullptr, nullptr);
+		snprintf(buf, sizeof(buf), "0x%08X %s", static_cast<unsigned>(r), tmp);
+		return buf;
+	}
+
+	static void NVSDK_CONV ngx_log_callback(const char *message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature)
+	{
+		std::string m(message ? message : "");
+		while (!m.empty() && (m.back() == '\n' || m.back() == '\r'))
+			m.pop_back();
+		// NGX at its normal level prints ~200 lines of start-up chatter, plus "errors" that are expected
+		// (no nvngx.dll next to the game, other NGX features not in the model cache). Keep only real
+		// problems unless the verbose log is on.
+		if (!config_get().debug_log)
+		{
+			const bool error = m.find("error") != std::string::npos || m.find("fail") != std::string::npos;
+			const bool benign = m.find("failed to load NGXCore") != std::string::npos || m.find("from cache") != std::string::npos ||
+				m.find("override module") != std::string::npos;
+			if (!error || benign)
+				return;
+		}
+		logf("NGX %s", m.c_str());
+	}
+
+	template <typename T> static void safe_release(T *&p) { if (p) { p->Release(); p = nullptr; } }
+
+	// ==========================================================================================
+	bool dlss_engine::ensure_ready(device *dev, const config &cfg)
+	{
+		if (_ready)
+		{
+			const backend b = choose_backend(cfg);
+			if (b != _backend)
+			{
+				// Switched in the menu: free what the other one holds once the GPU is done with it
+				if (_backend == backend::dlss && _feature != nullptr)
+				{
+					_retired.push_back({ _feature, _frame });
+					_feature = nullptr;
+				}
+				if (_backend == backend::fsr)
+					_fsr.release_context();
+				_backend = b;
+				_reset_next = true;
+				logf("upscaler: %s%s%s", b == backend::dlss ? "DLSS" : b == backend::fsr ? "FSR" : "none", _note.empty() ? "" : ", ", _note.c_str());
+			}
+			if (b == backend::none)
+				_failed = true;   // both were tried
+			return b != backend::none;
+		}
+		if (_failed)
+			return false;
+
+		_device = dev;
+		_d3d = reinterpret_cast<ID3D12Device *>(dev->get_native());
+		if (_d3d == nullptr)
+		{
+			logf("init: no D3D12 device");
+			_failed = true;
+			return false;
+		}
+
+		// ---- our descriptor heap and pipelines -----------------------------------------------
+		D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+		hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		hd.NumDescriptors = 1024;   // ring; each frame uses ~10, so a slot is reused ~100 frames later
+		hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		if (FAILED(_d3d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_heap))))
+		{
+			logf("init: CreateDescriptorHeap failed");
+			_failed = true;
+			return false;
+		}
+		_heap_size = hd.NumDescriptors;
+		_descriptor_size = _d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+		if (!create_pipelines())
+		{
+			_failed = true;
+			return false;
+		}
+
+		_ready = true;
+		logf("init: ready");
+		return ensure_ready(dev, cfg);   // now pick the upscaler
+	}
+
+	// Starts NVIDIA NGX and checks that DLSS runs on this graphics card. Tried once.
+	bool dlss_engine::start_ngx()
+	{
+		if (_ngx_tried)
+			return _ngx_ready;
+		_ngx_tried = true;
+
+		std::string gpu;
+		const uint32_t vendor = gpu_vendor(_d3d, &gpu);
+		logf("graphics card: %s (vendor 0x%04X)", gpu.c_str(), vendor);
+		if (vendor != 0 && vendor != k_vendor_nvidia)
+		{
+			_ngx_problem = "DLSS needs an NVIDIA RTX card";
+			return false;
+		}
+
+		// ---- NGX ------------------------------------------------------------------------------
+		const std::wstring &dir = module_dir();
+		const wchar_t *paths[] = { dir.c_str() };
+		NVSDK_NGX_FeatureCommonInfo info = {};
+		info.PathListInfo.Path = paths;
+		info.PathListInfo.Length = 1;
+		info.LoggingInfo.LoggingCallback = ngx_log_callback;
+		info.LoggingInfo.MinimumLoggingLevel = config_get().debug_log ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
+		info.LoggingInfo.DisableOtherLoggingSinks = true;
+
+		NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID(k_project_id, NVSDK_NGX_ENGINE_TYPE_UNREAL, "5.3", dir.c_str(), _d3d, &info, NVSDK_NGX_Version_API);
+		logf("NGX init: %s", ngx_result_str(r));
+		if (NVSDK_NGX_FAILED(r))
+		{
+			_ngx_problem = "NVIDIA NGX did not start";
+			return false;
+		}
+		_ngx_initialized = true;
+
+		NVSDK_NGX_Parameter *caps = nullptr;
+		r = NVSDK_NGX_D3D12_GetCapabilityParameters(&caps);
+		int available = 0, needs_driver = 0;
+		if (NVSDK_NGX_SUCCEED(r) && caps != nullptr)
+		{
+			NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+			NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
+			NVSDK_NGX_D3D12_DestroyParameters(caps);
+		}
+		logf("DLSS available=%d needs_updated_driver=%d", available, needs_driver);
+		if (!available)
+		{
+			_ngx_problem = needs_driver ? "DLSS needs a newer NVIDIA driver" : "DLSS needs an RTX card and nvngx_dlss.dll next to the game's exe";
+			return false;
+		}
+
+		r = NVSDK_NGX_D3D12_AllocateParameters(&_params);
+		if (NVSDK_NGX_FAILED(r) || _params == nullptr)
+		{
+			logf("NGX AllocateParameters: %s", ngx_result_str(r));
+			_ngx_problem = "NVIDIA NGX did not start";
+			return false;
+		}
+
+		_ngx_ready = true;
+		return true;
+	}
+
+	backend dlss_engine::choose_backend(const config &cfg)
+	{
+		_note.clear();
+		if (cfg.upscaler == upscaler_choice::automatic || cfg.upscaler == upscaler_choice::dlss)
+		{
+			if (start_ngx())
+				return backend::dlss;
+			if (cfg.upscaler == upscaler_choice::dlss)
+				_note = _ngx_problem;
+			if (_fsr.ensure_loaded(_d3d, module_dir()) && !_fsr.gave_up())
+				return backend::fsr;
+			_note = _ngx_problem + ". FSR: " + _fsr.problem();
+			return backend::none;
+		}
+		if (_fsr.ensure_loaded(_d3d, module_dir()) && !_fsr.gave_up())
+			return backend::fsr;
+		_note = "FSR: " + _fsr.problem();
+		if (start_ngx())
+			return backend::dlss;
+		_note += ". " + _ngx_problem;
+		return backend::none;
+	}
+
+	uint32_t gpu_vendor(ID3D12Device *device, std::string *name)
+	{
+		uint32_t vendor = 0;
+		IDXGIFactory4 *factory = nullptr;
+		if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+		{
+			IDXGIAdapter1 *adapter = nullptr;
+			DXGI_ADAPTER_DESC1 desc = {};
+			if (SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc1(&desc)))
+			{
+				vendor = desc.VendorId;
+				char text[256] = {};
+				WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, text, sizeof(text) - 1, nullptr, nullptr);
+				if (name != nullptr)
+					*name = text;
+			}
+			safe_release(adapter);
+			safe_release(factory);
+		}
+		return vendor;
+	}
+
+	bool dlss_engine::create_pipelines()
+	{
+		struct { const BYTE *code; size_t size; ID3D12RootSignature **rs; ID3D12PipelineState **pso; const char *name; } list[] = {
+			{ g_shader_prep, sizeof(g_shader_prep), &_prep_rs, &_prep_pso, "prep" },
+			{ g_shader_finalize, sizeof(g_shader_finalize), &_final_rs, &_final_pso, "finalize" },
+		};
+		for (auto &e : list)
+		{
+			// The root signature is embedded in the shader ([RootSignature] attribute)
+			HRESULT hr = _d3d->CreateRootSignature(0, e.code, e.size, IID_PPV_ARGS(e.rs));
+			if (FAILED(hr))
+			{
+				logf("init: CreateRootSignature(%s) failed 0x%08X", e.name, static_cast<unsigned>(hr));
+				return false;
+			}
+			D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+			pd.pRootSignature = *e.rs;
+			pd.CS = { e.code, e.size };
+			hr = _d3d->CreateComputePipelineState(&pd, IID_PPV_ARGS(e.pso));
+			if (FAILED(hr))
+			{
+				logf("init: CreateComputePipelineState(%s) failed 0x%08X", e.name, static_cast<unsigned>(hr));
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void dlss_engine::shutdown()
+	{
+		if (_feature != nullptr)
+			NVSDK_NGX_D3D12_ReleaseFeature(_feature);
+		_feature = nullptr;
+		for (auto &f : _retired)
+			NVSDK_NGX_D3D12_ReleaseFeature(f.first);
+		_retired.clear();
+		if (_params != nullptr)
+			NVSDK_NGX_D3D12_DestroyParameters(_params);
+		_params = nullptr;
+		if (_ngx_initialized)
+			NVSDK_NGX_D3D12_Shutdown1(_d3d);
+		_ngx_initialized = false;
+		_fsr.shutdown();
+
+		for (auto &p : _parked)
+			p.first->Release();
+		_parked.clear();
+		release_texture(_color);
+		for (int i = 0; i < k_ring; ++i)
+		{
+			release_texture(_motion_ring[i]);
+			release_texture(_depth_ring[i]);
+		}
+		release_texture(_output);
+		release_texture(_reactive);
+		safe_release(_prep_pso);
+		safe_release(_final_pso);
+		safe_release(_prep_rs);
+		safe_release(_final_rs);
+		safe_release(_heap);
+		_ready = false;
+	}
+
+	void dlss_engine::on_present()
+	{
+		++_frame;
+		_fsr.on_present();
+		for (size_t i = 0; i < _parked.size();)
+		{
+			if (_frame - _parked[i].second > 8)
+			{
+				_parked[i].first->Release();
+				_parked.erase(_parked.begin() + i);
+			}
+			else
+				++i;
+		}
+		// Features replaced on a resolution change are released once the GPU can no longer be using them
+		for (size_t i = 0; i < _retired.size();)
+		{
+			if (_frame - _retired[i].second > 8)
+			{
+				NVSDK_NGX_D3D12_ReleaseFeature(_retired[i].first);
+				_retired.erase(_retired.begin() + i);
+			}
+			else
+				++i;
+		}
+	}
+
+	// ==========================================================================================
+	bool dlss_engine::ensure_texture(texture &t, uint2 size, DXGI_FORMAT format, const wchar_t *name)
+	{
+		if (t.res != nullptr && t.size == size && t.format == format)
+			return true;
+		if (t.res != nullptr)
+		{
+			// Command lists already recorded may still use the old texture; D3D12 doesn't refcount on
+			// the GPU timeline, so park it and release it a few frames later.
+			_parked.push_back({ t.res, _frame });
+			t.res = nullptr;
+		}
+
+		D3D12_HEAP_PROPERTIES hp = {};
+		hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+		D3D12_RESOURCE_DESC rd = {};
+		rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rd.Width = size.x;
+		rd.Height = size.y;
+		rd.DepthOrArraySize = 1;
+		rd.MipLevels = 1;
+		rd.Format = format;
+		rd.SampleDesc.Count = 1;
+		rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		const HRESULT hr = _d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&t.res));
+		if (FAILED(hr))
+		{
+			logf("texture %ls %ux%u: CreateCommittedResource failed 0x%08X", name, size.x, size.y, static_cast<unsigned>(hr));
+			t.res = nullptr;
+			return false;
+		}
+		t.res->SetName(name);
+		t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		t.size = size;
+		t.format = format;
+		logf("texture %ls created: %ux%u format %d", name, size.x, size.y, static_cast<int>(format));
+		return true;
+	}
+
+	void dlss_engine::release_texture(texture &t)
+	{
+		safe_release(t.res);
+		t = texture();
+	}
+
+	void dlss_engine::transition(ID3D12GraphicsCommandList *cl, texture &t, D3D12_RESOURCE_STATES to)
+	{
+		if (t.state == to)
+			return;
+		D3D12_RESOURCE_BARRIER b = {};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = t.res;
+		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		b.Transition.StateBefore = t.state;
+		b.Transition.StateAfter = to;
+		cl->ResourceBarrier(1, &b);
+		t.state = to;
+	}
+
+	uint32_t dlss_engine::alloc_descriptors(uint32_t count)
+	{
+		if (_heap_next + count > _heap_size)
+			_heap_next = 0;
+		const uint32_t first = _heap_next;
+		_heap_next += count;
+		return first;
+	}
+
+	D3D12_CPU_DESCRIPTOR_HANDLE dlss_engine::cpu_handle(uint32_t index) const
+	{
+		D3D12_CPU_DESCRIPTOR_HANDLE h = _heap->GetCPUDescriptorHandleForHeapStart();
+		h.ptr += SIZE_T(index) * _descriptor_size;
+		return h;
+	}
+
+	D3D12_GPU_DESCRIPTOR_HANDLE dlss_engine::gpu_handle(uint32_t index) const
+	{
+		D3D12_GPU_DESCRIPTOR_HANDLE h = _heap->GetGPUDescriptorHandleForHeapStart();
+		h.ptr += UINT64(index) * _descriptor_size;
+		return h;
+	}
+
+	void dlss_engine::write_srv(uint32_t slot, resource res, const resource_view_desc &vd, DXGI_FORMAT fallback)
+	{
+		ID3D12Resource *const r = reinterpret_cast<ID3D12Resource *>(res.handle);
+		D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+		d.Format = vd.format != format::unknown ? static_cast<DXGI_FORMAT>(vd.format) : fallback;
+		d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		if (vd.type == resource_view_type::texture_2d_array)
+		{
+			d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+			d.Texture2DArray.MostDetailedMip = vd.texture.first_level;
+			d.Texture2DArray.MipLevels = 1;
+			d.Texture2DArray.FirstArraySlice = vd.texture.first_layer;
+			d.Texture2DArray.ArraySize = 1;
+		}
+		else
+		{
+			d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			d.Texture2D.MostDetailedMip = vd.texture.first_level;
+			d.Texture2D.MipLevels = 1;
+		}
+		_d3d->CreateShaderResourceView(r, &d, cpu_handle(slot));
+	}
+
+	void dlss_engine::write_srv(uint32_t slot, const texture &t)
+	{
+		D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+		d.Format = t.format;
+		d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		d.Texture2D.MipLevels = 1;
+		_d3d->CreateShaderResourceView(t.res, &d, cpu_handle(slot));
+	}
+
+	void dlss_engine::write_null_srv(uint32_t slot, DXGI_FORMAT format)
+	{
+		D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+		d.Format = format;
+		d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		d.Texture2D.MipLevels = 1;
+		_d3d->CreateShaderResourceView(nullptr, &d, cpu_handle(slot));
+	}
+
+	bool dlss_engine::write_uav(uint32_t slot, resource res, const resource_view_desc &vd)
+	{
+		ID3D12Resource *const r = reinterpret_cast<ID3D12Resource *>(res.handle);
+		DXGI_FORMAT f = static_cast<DXGI_FORMAT>(vd.format);
+		if (f == DXGI_FORMAT_UNKNOWN)
+			f = r->GetDesc().Format;
+		if (f == DXGI_FORMAT_UNKNOWN)
+			return false;
+		D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+		d.Format = f;
+		if (vd.type == resource_view_type::texture_2d_array)
+		{
+			d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+			d.Texture2DArray.MipSlice = vd.texture.first_level;
+			d.Texture2DArray.FirstArraySlice = vd.texture.first_layer;
+			d.Texture2DArray.ArraySize = 1;
+		}
+		else
+		{
+			d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+			d.Texture2D.MipSlice = vd.texture.first_level;
+		}
+		_d3d->CreateUnorderedAccessView(r, nullptr, &d, cpu_handle(slot));
+		return true;
+	}
+
+	void dlss_engine::write_uav(uint32_t slot, const texture &t)
+	{
+		D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+		d.Format = t.format;
+		d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+		_d3d->CreateUnorderedAccessView(t.res, nullptr, &d, cpu_handle(slot));
+	}
+
+	void dlss_engine::write_null_uav(uint32_t slot, DXGI_FORMAT format)
+	{
+		D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+		d.Format = format;
+		d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+		_d3d->CreateUnorderedAccessView(nullptr, nullptr, &d, cpu_handle(slot));
+	}
+
+	// ==========================================================================================
+	bool dlss_engine::prepare(command_list *cmd, const tsr_inputs &in, const config &cfg)
+	{
+		_prepared = false;
+		if (!_ready || in.color.handle == 0 || in.velocity.handle == 0 || in.view_size.x == 0 || in.view_size.y == 0)
+			return false;
+
+		// Motion and depth rotate through k_ring copies: frame generation reads a frame's copies when
+		// that frame is presented, which can be after the next frame's prep pass has run.
+		_ring = (_ring + 1) % k_ring;
+		texture &_motion = _motion_ring[_ring];
+		texture &_depth = _depth_ring[_ring];
+		// DLSS can read a viewport anywhere inside larger textures, FSR can't: it gets textures of exactly
+		// the viewport's size, starting at (0,0).
+		// FSR frame generation reads the same motion and depth, so it needs that too, whatever upscales.
+		const bool fsr = _backend == backend::fsr;
+		const bool at_origin = fsr || framegen_is_fsr();
+		const uint2 size = at_origin ? in.view_size : in.extent;
+		const uint2 shift = at_origin ? in.view_min : uint2{};
+		_has_reactive = fsr && cfg.fsr_reactive && cfg.composite_translucency && in.has_translucency && in.translucency.handle != 0;
+		if (!ensure_texture(_color, size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS color") ||
+			!ensure_texture(_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS motion") ||
+			!ensure_texture(_depth, size, DXGI_FORMAT_R32_FLOAT, L"AincradDLSS depth") ||
+			(_has_reactive && !ensure_texture(_reactive, size, DXGI_FORMAT_R8_UNORM, L"AincradDLSS reactive mask")))
+			return false;
+
+		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+
+		transition(cl, _color, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		transition(cl, _motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		transition(cl, _depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		if (_has_reactive)
+			transition(cl, _reactive, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+		const uint32_t base = alloc_descriptors(8);
+		write_srv(base + 0, in.color, in.color_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
+		if (in.has_translucency && in.translucency.handle != 0)
+			write_srv(base + 1, in.translucency, in.translucency_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
+		else
+			write_null_srv(base + 1, DXGI_FORMAT_R16G16B16A16_FLOAT);
+		write_srv(base + 2, in.velocity, in.velocity_vd, DXGI_FORMAT_R16G16_FLOAT);
+		if (in.depth.handle != 0)
+			write_srv(base + 3, in.depth, in.depth_vd, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+		else
+			write_null_srv(base + 3, DXGI_FORMAT_R32_FLOAT);
+		write_uav(base + 4, _color);
+		write_uav(base + 5, _motion);
+		write_uav(base + 6, _depth);
+		if (_has_reactive)
+			write_uav(base + 7, _reactive);
+		else
+			write_null_uav(base + 7, DXGI_FORMAT_R8_UNORM);
+
+		struct { uint32_t view_min[2], view_size[2]; int32_t trans_off[2]; uint32_t flags, pad0, trans_max[2], out_shift[2]; } c = {};
+		c.view_min[0] = in.view_min.x; c.view_min[1] = in.view_min.y;
+		c.view_size[0] = in.view_size.x; c.view_size[1] = in.view_size.y;
+		c.trans_off[0] = in.translucency_offset.x; c.trans_off[1] = in.translucency_offset.y;
+		c.trans_max[0] = in.translucency_max.x; c.trans_max[1] = in.translucency_max.y;
+		c.out_shift[0] = shift.x; c.out_shift[1] = shift.y;
+		c.flags = ((cfg.composite_translucency && in.has_translucency && in.translucency.handle != 0) ? 1u : 0u)
+			| (cfg.mv_gamma ? 2u : 0u)
+			| (in.depth.handle != 0 ? 4u : 0u)
+			| (_has_reactive ? 8u : 0u);
+		static_assert(sizeof(c) == 12 * 4, "prep constants");
+
+		cl->SetDescriptorHeaps(1, &_heap);
+		cl->SetComputeRootSignature(_prep_rs);
+		cl->SetPipelineState(_prep_pso);
+		cl->SetComputeRoot32BitConstants(0, 12, &c, 0);
+		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
+		cl->Dispatch((in.view_size.x + 7) / 8, (in.view_size.y + 7) / 8, 1);
+
+		transition(cl, _color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		transition(cl, _motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		transition(cl, _depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		if (_has_reactive)
+			transition(cl, _reactive, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+		_last = in;
+		_last.extent = size;
+		_last.view_min = { in.view_min.x - shift.x, in.view_min.y - shift.y };
+		_prepared = true;
+		return true;
+	}
+
+	static NVSDK_NGX_PerfQuality_Value quality_for_ratio(float ratio)
+	{
+		if (ratio >= 0.99f) return NVSDK_NGX_PerfQuality_Value_DLAA;
+		if (ratio >= 0.62f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+		if (ratio >= 0.54f) return NVSDK_NGX_PerfQuality_Value_Balanced;
+		if (ratio >= 0.42f) return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+		return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+	}
+
+	bool dlss_engine::ensure_feature(ID3D12GraphicsCommandList *cl, uint2 render, uint2 output, const config &cfg)
+	{
+		int flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+		if (cfg.auto_exposure)
+			flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+
+		if (_feature != nullptr && _feature_render == render && _feature_output == output && _feature_flags == flags && _feature_preset == cfg.render_preset)
+			return true;
+
+		if (_feature != nullptr)
+		{
+			_retired.push_back({ _feature, _frame });
+			_feature = nullptr;
+		}
+
+		const unsigned preset = static_cast<unsigned>(cfg.render_preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, preset);
+		NVSDK_NGX_Parameter_SetUI(_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, preset);
+
+		const float ratio = std::min(float(render.x) / float(output.x), float(render.y) / float(output.y));
+		NVSDK_NGX_DLSS_Create_Params cp = {};
+		cp.Feature.InWidth = render.x;
+		cp.Feature.InHeight = render.y;
+		cp.Feature.InTargetWidth = output.x;
+		cp.Feature.InTargetHeight = output.y;
+		cp.Feature.InPerfQualityValue = quality_for_ratio(ratio);
+		cp.InFeatureCreateFlags = flags;
+		cp.InEnableOutputSubrects = false;
+
+		const NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(cl, 1, 1, &_feature, _params, &cp);
+		logf("create DLSS: render %ux%u -> output %ux%u (ratio %.3f, quality mode %d, preset %d, flags 0x%X): %s",
+			render.x, render.y, output.x, output.y, ratio, static_cast<int>(cp.Feature.InPerfQualityValue), cfg.render_preset, flags, ngx_result_str(r));
+		if (NVSDK_NGX_FAILED(r))
+		{
+			_feature = nullptr;
+			return false;
+		}
+		_feature_render = render;
+		_feature_output = output;
+		_feature_flags = flags;
+		_feature_preset = cfg.render_preset;
+		_feature_quality = static_cast<int>(cp.Feature.InPerfQualityValue);
+		_reset_next = true;
+		return true;
+	}
+
+	bool dlss_engine::evaluate_dlss(ID3D12GraphicsCommandList *cl, const tsr_outputs &out, const config &cfg)
+	{
+		if (!ensure_feature(cl, _last.view_size, out.out_size, cfg))
+			return false;
+
+		NVSDK_NGX_D3D12_DLSS_Eval_Params ep = {};
+		ep.Feature.pInColor = _color.res;
+		ep.Feature.pInOutput = _output.res;
+		ep.pInDepth = _depth_ring[_ring].res;
+		ep.pInMotionVectors = _motion_ring[_ring].res;
+		ep.InJitterOffsetX = _last.jitter.x * cfg.jitter_sign_x;
+		ep.InJitterOffsetY = _last.jitter.y * cfg.jitter_sign_y;
+		ep.InRenderSubrectDimensions = { _last.view_size.x, _last.view_size.y };
+		ep.InReset = (_reset_next || _last.camera_cut) ? 1 : 0;
+		// UE velocity is current minus previous in screen units; DLSS wants previous minus current in pixels
+		ep.InMVScaleX = -_last.velocity_to_pixels.x;
+		ep.InMVScaleY = -_last.velocity_to_pixels.y;
+		ep.InColorSubrectBase = { _last.view_min.x, _last.view_min.y };
+		ep.InDepthSubrectBase = { _last.view_min.x, _last.view_min.y };
+		ep.InMVSubrectBase = { _last.view_min.x, _last.view_min.y };
+		ep.InOutputSubrectBase = { 0, 0 };
+		ep.InPreExposure = 1.0f;
+		ep.InExposureScale = 1.0f;
+
+		const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(cl, _feature, _params, &ep);
+		const bool ok = NVSDK_NGX_SUCCEED(r);
+		++_evaluations;
+		if (!ok || log_gate("evaluate", 5, 1200))
+			logf("evaluate #%llu: %s render %ux%u at (%u,%u) of %ux%u -> %ux%u, jitter (%+.4f, %+.4f), mv scale (%.1f, %.1f), reset %d, depth %s",
+				static_cast<unsigned long long>(_evaluations), ngx_result_str(r), _last.view_size.x, _last.view_size.y, _last.view_min.x, _last.view_min.y,
+				_last.extent.x, _last.extent.y, out.out_size.x, out.out_size.y, ep.InJitterOffsetX, ep.InJitterOffsetY, ep.InMVScaleX, ep.InMVScaleY,
+				ep.InReset, _last.depth.handle != 0 ? "yes" : "MISSING");
+		return ok;
+	}
+
+	bool dlss_engine::evaluate_fsr(ID3D12GraphicsCommandList *cl, const tsr_outputs &out, const config &cfg)
+	{
+		LARGE_INTEGER now, frequency;
+		QueryPerformanceCounter(&now);
+		QueryPerformanceFrequency(&frequency);
+		const double ms = _last_upscale.QuadPart != 0 ? double(now.QuadPart - _last_upscale.QuadPart) * 1000.0 / double(frequency.QuadPart) : 16.6;
+		_last_upscale = now;
+
+		fsr_frame f;
+		f.cl = cl;
+		f.color = _color.res;
+		f.depth = _depth_ring[_ring].res;
+		f.motion = _motion_ring[_ring].res;
+		f.output = _output.res;
+		f.reactive = _has_reactive ? _reactive.res : nullptr;
+		f.render = _last.view_size;
+		f.upscaled = out.out_size;
+		f.jitter = { _last.jitter.x * cfg.jitter_sign_x, _last.jitter.y * cfg.jitter_sign_y };
+		// Same convention as DLSS: previous minus current, in render pixels
+		f.mv_scale = { -_last.velocity_to_pixels.x, -_last.velocity_to_pixels.y };
+		f.frame_ms = float(std::clamp(ms, 1.0, 200.0));
+		if (_last.near_plane > 0)
+			f.near_plane = _last.near_plane;
+		if (_last.fov_y > 0)
+			f.fov_y = _last.fov_y;
+		f.reset = _reset_next || _last.camera_cut;
+		++_evaluations;
+		if (_fsr.evaluate(f, cfg.upscaler == upscaler_choice::fsr3, cfg.auto_exposure, cfg.debug_log))
+			return true;
+		status_update([&](status &s) { s.problem = _fsr.problem().empty() ? "FSR failed (see AincradDLSS.log)" : _fsr.problem(); });
+		return false;
+	}
+
+	bool dlss_engine::upscale(command_list *cmd, const tsr_outputs &out, const config &cfg)
+	{
+		if (!_ready || !_prepared || out.out0.handle == 0 || out.out_size.x == 0 || out.out_size.y == 0)
+			return false;
+		_prepared = false;
+
+		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+
+		if (!ensure_texture(_output, out.out_size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS output"))
+			return false;
+		transition(cl, _output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		if (!(_backend == backend::fsr ? evaluate_fsr(cl, out, cfg) : evaluate_dlss(cl, out, cfg)))
+			return false;
+		_reset_next = false;
+
+		// ---- copy into the game's outputs -----------------------------------------------------
+		transition(cl, _output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+		const uint32_t base = alloc_descriptors(3);
+		write_srv(base + 0, _output);
+		if (!write_uav(base + 1, out.out0, out.out0_vd))
+			return false;
+		const bool half = out.write_half && cfg.fill_half_res && out.out1.handle != 0 && write_uav(base + 2, out.out1, out.out1_vd);
+		if (!half)
+			write_null_uav(base + 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+		struct { uint32_t out_min[2], out_size[2], write_half; float sharpness; uint32_t pad[2]; } c = {};
+		c.out_min[0] = out.out_min.x; c.out_min[1] = out.out_min.y;
+		c.out_size[0] = out.out_size.x; c.out_size[1] = out.out_size.y;
+		c.write_half = half ? 1u : 0u;
+		c.sharpness = float(cfg.sharpness) / 100.0f;
+
+		// The upscaler changed descriptor heaps and root signature, so set ours again
+		cl->SetDescriptorHeaps(1, &_heap);
+		cl->SetComputeRootSignature(_final_rs);
+		cl->SetPipelineState(_final_pso);
+		cl->SetComputeRoot32BitConstants(0, 8, &c, 0);
+		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
+		cl->Dispatch((out.out_size.x + 15) / 16, (out.out_size.y + 15) / 16, 1);
+
+		transition(cl, _output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+		const uint64_t evals = _evaluations;
+		const uint2 render = _last.view_size, output = out.out_size;
+		const int quality = _feature_quality, preset = _feature_preset;
+		const std::string upscaler = _backend == backend::fsr ? _fsr.version() : "DLSS";
+		status_update([&](status &s) {
+			s.upscaler = upscaler; s.fsr = _backend == backend::fsr; s.fsr_versions = _fsr.available(); s.note = _note;
+			s.last_dlss_frame = s.frame; s.evaluations = evals; s.render = render; s.output = output;
+			s.quality_mode = quality; s.preset = preset; s.problem.clear();
+		});
+		return true;
+	}
+}

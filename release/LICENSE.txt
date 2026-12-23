@@ -1,0 +1,54 @@
+Aincrad DLSS - licence
+======================
+
+Copyright (c) 2026 iinori and Claude (Anthropic's AI assistant).
+
+The mod's own code is under the MIT licence:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+It is an unofficial mod. It is not made, sponsored or endorsed by NVIDIA, AMD, Bandai Namco or the
+makers of Echoes of Aincrad.
+
+
+NVIDIA components
+-----------------
+AincradDLSS.addon64 contains NVIDIA NGX SDK object code (nvsdk_ngx_s.lib), and the mod works with
+NVIDIA DLSS files you download from NVIDIA. These NVIDIA components remain the property of NVIDIA
+Corporation and are licensed, not sold, under the NVIDIA RTX SDKs License. By using them you agree
+that:
+  a. you may not reverse engineer, decompile or disassemble them, or remove copyright or other
+     proprietary notices from them;
+  b. you may not copy, sell, rent, sublicense, distribute or modify them on their own, separately
+     from this mod;
+  c. you may not bypass, disable or circumvent any technical limitation, encryption, security or
+     authentication mechanism in them;
+  d. you may not use them in any system where failure could result in personal injury, death or
+     catastrophic loss;
+  e. they are provided by NVIDIA "as is", and NVIDIA is not liable for any damages arising from
+     their use.
+NVIDIA and DLSS are trademarks and/or registered trademarks of NVIDIA Corporation.
+
+NVIDIA Streamline (the sl.*.dll files) is used under the MIT licence: see THIRD_PARTY_NOTICES.txt.
+
+
+AMD components
+--------------
+The files in the fsr folder are unmodified AMD FSR SDK files. They remain the property of Advanced
+Micro Devices, Inc. and are used under the licence in LICENSE-AMD-FSR.txt.
