@@ -4,10 +4,12 @@
 #include "diag.hpp"
 #include "shader_prep.h"
 #include "shader_finalize.h"
+#include "shader_copy_velocity.h"
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 #include <algorithm>
+#include <cstring>
 
 namespace adlss
 {
@@ -99,7 +101,7 @@ namespace adlss
 		_heap_size = hd.NumDescriptors;
 		_descriptor_size = _d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-		if (!create_pipelines())
+		if (!create_pipelines() || !create_counts())
 		{
 			_failed = true;
 			return false;
@@ -276,6 +278,7 @@ namespace adlss
 		struct { const BYTE *code; size_t size; ID3D12RootSignature **rs; ID3D12PipelineState **pso; const char *name; } list[] = {
 			{ g_shader_prep, sizeof(g_shader_prep), &_prep_rs, &_prep_pso, "prep" },
 			{ g_shader_finalize, sizeof(g_shader_finalize), &_final_rs, &_final_pso, "finalize" },
+			{ g_shader_copy_velocity, sizeof(g_shader_copy_velocity), &_copy_rs, &_copy_pso, "copy velocity" },
 		};
 		for (auto &e : list)
 		{
@@ -326,6 +329,16 @@ namespace adlss
 		}
 		release_texture(_output);
 		release_texture(_reactive);
+		release_texture(_raw_velocity);
+		release_texture(_raw_motion);
+		_raw_frame = 0;
+		safe_release(_counts);
+		safe_release(_counts_readback);
+		_counts_data = nullptr;
+		memset(_count_last, 0, sizeof(_count_last));
+		_count_slot = _count_frames = 0;
+		safe_release(_copy_pso);
+		safe_release(_copy_rs);
 		safe_release(_prep_pso);
 		safe_release(_final_pso);
 		safe_release(_prep_rs);
@@ -537,6 +550,94 @@ namespace adlss
 	}
 
 	// ==========================================================================================
+	bool dlss_engine::create_counts()
+	{
+		D3D12_HEAP_PROPERTIES hp = {};
+		D3D12_RESOURCE_DESC rd = {};
+		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+		rd.SampleDesc.Count = 1;
+		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		rd.Width = 256;
+		rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+		HRESULT hr = _d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&_counts));
+		rd.Width = k_count_slots * 16;
+		rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+		hp.Type = D3D12_HEAP_TYPE_READBACK;
+		void *p = nullptr;
+		if (SUCCEEDED(hr))
+			hr = _d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&_counts_readback));
+		if (SUCCEEDED(hr))
+			hr = _counts_readback->Map(0, nullptr, &p);
+		if (FAILED(hr))
+		{
+			logf("init: buffers for the motion counts failed 0x%08X", static_cast<unsigned>(hr));
+			return false;
+		}
+		_counts_data = static_cast<const uint32_t *>(p);
+		return true;
+	}
+
+	// Copies the running counts out, and every 300 frames compares them with the previous ones
+	void dlss_engine::read_counts(ID3D12GraphicsCommandList *cl)
+	{
+		D3D12_RESOURCE_BARRIER b = {};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition = { _counts, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+		cl->ResourceBarrier(1, &b);
+		_count_slot = (_count_slot + 1) % k_count_slots;
+		uint32_t now[4];
+		memcpy(now, _counts_data + _count_slot * 4, sizeof(now));   // written k_count_slots frames ago
+		cl->CopyBufferRegion(_counts_readback, UINT64(_count_slot) * 16, _counts, 0, 16);
+		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+		cl->ResourceBarrier(1, &b);
+
+		if (++_count_frames % 300 != 0)
+			return;
+		uint32_t d[4];
+		for (int i = 0; i < 4; ++i)
+		{
+			d[i] = now[i] - _count_last[i];   // wraps around correctly
+			_count_last[i] = now[i];
+		}
+		if (d[0] == 0)
+			return;
+		const bool enough = d[2] > 5000;   // the camera or something big moved
+		const float match = enough ? float(d[3]) / float(d[2]) : -1.0f;
+		if (enough)
+			status_update([&](status &s) { s.raw_match = match; });
+		if (enough && log_gate("raw_match", 40, 20))
+			logf("raw motion: agrees with TSR's on %.1f%% of moving pixels (%.1f%% of the image moved, the game wrote velocity for %.1f%%)",
+				match * 100.0f, 100.0f * float(d[2]) / float(d[0]), 100.0f * float(d[1]) / float(d[0]));
+	}
+
+	bool dlss_engine::capture_velocity(command_list *cmd, resource velocity, const resource_view_desc &vd)
+	{
+		if (!_ready || velocity.handle == 0)
+			return false;
+		const D3D12_RESOURCE_DESC d = reinterpret_cast<ID3D12Resource *>(velocity.handle)->GetDesc();
+		const uint2 size = { uint32_t(d.Width), d.Height };
+		if (!ensure_texture(_raw_velocity, size, DXGI_FORMAT_R16G16_UNORM, L"AincradDLSS raw velocity"))
+			return false;
+
+		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
+		transition(cl, { &_raw_velocity }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		const uint32_t base = alloc_descriptors(2);
+		write_srv(base + 0, velocity, vd, DXGI_FORMAT_R16G16B16A16_UNORM);
+		write_uav(base + 1, _raw_velocity);
+		const uint32_t c[2] = { size.x, size.y };
+		cl->SetDescriptorHeaps(1, &_heap);
+		cl->SetComputeRootSignature(_copy_rs);
+		cl->SetPipelineState(_copy_pso);
+		cl->SetComputeRoot32BitConstants(0, 2, c, 0);
+		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
+		cl->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
+		transition(cl, { &_raw_velocity }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		_raw_frame = _frame + 1;   // + 1 so 0 stays "none"
+		return true;
+	}
+
 	bool dlss_engine::prepare(command_list *cmd, const tsr_inputs &in, const config &cfg)
 	{
 		_prepared = false;
@@ -559,15 +660,21 @@ namespace adlss
 		if (!ensure_texture(_color, size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS color") ||
 			!ensure_texture(_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS motion") ||
 			!ensure_texture(_depth, size, DXGI_FORMAT_R32_FLOAT, L"AincradDLSS depth") ||
+			!ensure_texture(_raw_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS raw motion") ||
 			(_has_reactive && !ensure_texture(_reactive, size, DXGI_FORMAT_R8_UNORM, L"AincradDLSS reactive mask")))
 			return false;
 
 		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
 
-		_timer.begin(cl);
-		transition(cl, { &_color, &_motion, &_depth, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		// A capture from this frame or the one before counts: the game may record this pass before the capture,
+		// and present in between. On the GPU the capture always runs first.
+		_has_raw = cfg.raw_motion && in.has_clip_to_prev && in.depth.handle != 0 && _raw_velocity.res != nullptr &&
+			_raw_velocity.size == in.extent && _raw_frame != 0 && _frame + 1 - _raw_frame <= 1;
 
-		const uint32_t base = alloc_descriptors(8);
+		_timer.begin(cl);
+		transition(cl, { &_color, &_motion, &_depth, &_raw_motion, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+		const uint32_t base = alloc_descriptors(10);
 		write_srv(base + 0, in.color, in.color_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
 		if (in.has_translucency && in.translucency.handle != 0)
 			write_srv(base + 1, in.translucency, in.translucency_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -578,15 +685,21 @@ namespace adlss
 			write_srv(base + 3, in.depth, in.depth_vd, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
 		else
 			write_null_srv(base + 3, DXGI_FORMAT_R32_FLOAT);
-		write_uav(base + 4, _color);
-		write_uav(base + 5, _motion);
-		write_uav(base + 6, _depth);
-		if (_has_reactive)
-			write_uav(base + 7, _reactive);
+		if (_has_raw)
+			write_srv(base + 4, _raw_velocity);
 		else
-			write_null_uav(base + 7, DXGI_FORMAT_R8_UNORM);
+			write_null_srv(base + 4, DXGI_FORMAT_R16G16_UNORM);
+		write_uav(base + 5, _color);
+		write_uav(base + 6, _motion);
+		write_uav(base + 7, _depth);
+		if (_has_reactive)
+			write_uav(base + 8, _reactive);
+		else
+			write_null_uav(base + 8, DXGI_FORMAT_R8_UNORM);
+		write_uav(base + 9, _raw_motion);
 
-		struct { uint32_t view_min[2], view_size[2]; int32_t trans_off[2]; uint32_t flags, pad0, trans_max[2], out_shift[2]; } c = {};
+		struct { uint32_t view_min[2], view_size[2]; int32_t trans_off[2]; uint32_t flags, pad0, trans_max[2], out_shift[2]; float clip_to_prev[16]; } c = {};
+		memcpy(c.clip_to_prev, in.clip_to_prev, sizeof(c.clip_to_prev));
 		c.view_min[0] = in.view_min.x; c.view_min[1] = in.view_min.y;
 		c.view_size[0] = in.view_size.x; c.view_size[1] = in.view_size.y;
 		c.trans_off[0] = in.translucency_offset.x; c.trans_off[1] = in.translucency_offset.y;
@@ -595,17 +708,21 @@ namespace adlss
 		c.flags = ((cfg.composite_translucency && in.has_translucency && in.translucency.handle != 0) ? 1u : 0u)
 			| (cfg.mv_gamma ? 2u : 0u)
 			| (in.depth.handle != 0 ? 4u : 0u)
-			| (_has_reactive ? 8u : 0u);
-		static_assert(sizeof(c) == 12 * 4, "prep constants");
+			| (_has_reactive ? 8u : 0u)
+			| (_has_raw ? 16u : 0u);
+		static_assert(sizeof(c) == 28 * 4, "prep constants");
 
 		cl->SetDescriptorHeaps(1, &_heap);
 		cl->SetComputeRootSignature(_prep_rs);
 		cl->SetPipelineState(_prep_pso);
-		cl->SetComputeRoot32BitConstants(0, 12, &c, 0);
+		cl->SetComputeRoot32BitConstants(0, 28, &c, 0);
 		cl->SetComputeRootDescriptorTable(1, gpu_handle(base));
+		cl->SetComputeRootUnorderedAccessView(2, _counts->GetGPUVirtualAddress());
 		cl->Dispatch((in.view_size.x + 7) / 8, (in.view_size.y + 7) / 8, 1);
 
-		transition(cl, { &_color, &_motion, &_depth, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		if (_has_raw)
+			read_counts(cl);
+		transition(cl, { &_color, &_motion, &_depth, &_raw_motion, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		_timer.mark(cl, gpu_timer::prep_end);
 
 		_last = in;
@@ -686,7 +803,7 @@ namespace adlss
 		ep.Feature.pInColor = _color.res;
 		ep.Feature.pInOutput = _output.res;
 		ep.pInDepth = _depth_ring[_ring].res;
-		ep.pInMotionVectors = _motion_ring[_ring].res;
+		ep.pInMotionVectors = _has_raw ? _raw_motion.res : _motion_ring[_ring].res;
 		ep.InJitterOffsetX = _last.jitter.x * cfg.jitter_sign_x;
 		ep.InJitterOffsetY = _last.jitter.y * cfg.jitter_sign_y;
 		ep.InRenderSubrectDimensions = { _last.view_size.x, _last.view_size.y };
@@ -729,7 +846,7 @@ namespace adlss
 		f.cl = cl;
 		f.color = _color.res;
 		f.depth = _depth_ring[_ring].res;
-		f.motion = _motion_ring[_ring].res;
+		f.motion = _has_raw ? _raw_motion.res : _motion_ring[_ring].res;
 		f.output = _output.res;
 		f.reactive = _has_reactive ? _reactive.res : nullptr;
 		f.render = _last.view_size;
@@ -797,6 +914,7 @@ namespace adlss
 		_timer.end(cl);
 
 		const uint64_t evals = _evaluations;
+		const bool raw = _has_raw;
 		const uint2 render = _last.view_size, output = out.out_size;
 		const int quality = _feature_quality, preset = _feature_preset;
 		const std::string upscaler = _backend == backend::fsr ? _fsr.version() : "DLSS";
@@ -820,6 +938,7 @@ namespace adlss
 			s.upscaler = upscaler; s.fsr = _backend == backend::fsr; s.fsr_versions = _fsr.available(); s.note = _note;
 			s.last_dlss_frame = s.frame; s.evaluations = evals; s.render = render; s.output = output;
 			s.quality_mode = quality; s.preset = preset; s.problem.clear();
+			s.raw_motion = raw;
 			s.gpu_timed = timed; s.gpu_prep = gpu.prep; s.gpu_upscale = gpu.upscale; s.gpu_output = gpu.output;
 		});
 		return true;

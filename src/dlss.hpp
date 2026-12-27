@@ -27,6 +27,8 @@ namespace adlss
 		float pre_exposure = 1.0f;   // what UE already multiplied the scene colour by
 		float near_plane = 0;       // from UE's View buffer, 0 = not known (FSR uses these two)
 		float fov_y = 0;            // radians
+		bool has_clip_to_prev = false;
+		float clip_to_prev[16] = {};   // from UE's View buffer, for raw motion where the game wrote no velocity
 	};
 
 	// Where the final image goes (TSR's SceneColorOutputMip0 / Mip1).
@@ -56,6 +58,9 @@ namespace adlss
 		bool failed() const { return _failed; }
 		void shutdown();
 
+		// Keeps a copy of the game's own velocity texture. Called while the game has it bound for a compute shader,
+		// maybe on another command list and thread than this frame's prepare(), and even after it.
+		bool capture_velocity(command_list *cmd, resource velocity, const resource_view_desc &vd);
 		// Records the prep pass: composite + velocity decode + depth copy into our own textures.
 		bool prepare(command_list *cmd, const tsr_inputs &in, const config &cfg);
 		// Runs the upscaler on what prepare() produced and writes the result into the game's TSR outputs.
@@ -120,11 +125,23 @@ namespace adlss
 		uint32_t _heap_size = 0;
 		uint32_t _heap_next = 0;
 
-		ID3D12RootSignature *_prep_rs = nullptr, *_final_rs = nullptr;
-		ID3D12PipelineState *_prep_pso = nullptr, *_final_pso = nullptr;
+		ID3D12RootSignature *_prep_rs = nullptr, *_final_rs = nullptr, *_copy_rs = nullptr;
+		ID3D12PipelineState *_prep_pso = nullptr, *_final_pso = nullptr, *_copy_pso = nullptr;
 
 		static constexpr int k_ring = 3;
 		texture _color, _output, _reactive;
+		// Raw motion. The game's velocity is recorded by one command list and read by another, so it's always
+		// left in NON_PIXEL_SHADER_RESOURCE, whatever order the two are recorded in.
+		texture _raw_velocity, _raw_motion;
+		uint64_t _raw_frame = 0;       // frame of the last capture, 0 = none
+		bool _has_raw = false;         // prepare() wrote _raw_motion
+		ID3D12Resource *_counts = nullptr, *_counts_readback = nullptr;   // the prep shader's agreement counts
+		const uint32_t *_counts_data = nullptr;
+		static constexpr uint32_t k_count_slots = 10;
+		uint32_t _count_slot = 0, _count_frames = 0;
+		uint32_t _count_last[4] = {};
+		bool create_counts();
+		void read_counts(ID3D12GraphicsCommandList *cl);
 		texture _motion_ring[k_ring], _depth_ring[k_ring];
 		int _ring = 0;
 

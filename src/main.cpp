@@ -9,6 +9,8 @@
 //     run a small prep pass (composite translucency, decode velocity, copy depth), and skip TSR.
 //  4. Single-pass TSR: DLSS runs right there and writes TSR's outputs.
 //     Two-pass TSR (history above 100%, as in this game): DLSS runs at the resolve pass instead.
+//     DLSS and FSR want the game's own motion vectors, but UpdateHistory only has the ones TSR dilated. So
+//     the game's velocity texture is copied earlier in the frame, when TSR's DilateVelocity pass reads it.
 //  5. All compute state the game had bound is put back, so the engine never notices.
 #include "common.hpp"
 #include "config.hpp"
@@ -82,6 +84,12 @@ namespace
 		fg_inputs fg;
 	} g_pending;
 	uint32_t g_unconsumed = 0;
+
+	// For finding TSR's DilateVelocity pass. Atomics, because its candidates run on several recording threads.
+	std::atomic<bool> g_want_velocity{ false };
+	std::atomic<uint32_t> g_input_w{ 0 }, g_input_h{ 0 };   // UpdateHistory's input texture size, last seen
+	std::atomic<uint32_t> g_describe_left{ 0 };             // candidates still to describe in the log
+	uint64_t g_last_capture = 0, g_updates = 0;             // both count UpdateHistory passes
 
 	bool g_two_pass_disabled = false;
 	bool g_was_enabled = true;
@@ -288,6 +296,84 @@ namespace
 		framegen_submit(cmd, fg);
 	}
 
+	// ---- TSR DilateVelocity ---------------------------------------------------------------------
+	// The pass that reads the game's own velocity (16-bit unorm, drawn as a render target, at the size of TSR's
+	// input) and writes a two-channel 16-bit texture of the same size: the dilated velocity UpdateHistory reads.
+	// Called just before it runs, so the velocity is complete and readable by compute shaders. It always runs too.
+	void on_dilate_candidate(command_list *cmd, cmd_state &st, const pipeline_info &pi)
+	{
+		candidate_state &known = *pi.candidate;
+		const bool describe = g_describe_left.load(std::memory_order_relaxed) != 0 && !known.described.load(std::memory_order_relaxed);
+		if (known.misses.load(std::memory_order_relaxed) >= 8 && !describe)
+			return;
+		const uint2 want = { g_input_w.load(), g_input_h.load() };
+		if (want.x == 0)
+			return;
+
+		device *const dev = cmd->get_device();
+		std::string text;
+		resource velocity = { 0 };
+		resource_view_desc velocity_vd;
+		bool velocity_any = false, dilated = false;   // velocity_any: whatever its size
+		const auto visit = [&](descriptor_type type, uint32_t mask, const std::function<void(resource, const resource_view_desc &, const resource_desc &)> &fn) {
+			for (uint32_t reg = 0; mask != 0; ++reg, mask >>= 1)
+			{
+				resource res = { 0 };
+				resource_view_desc vd;
+				if ((mask & 1) == 0 || !view_info(dev, st, type, reg, res, vd))
+					continue;
+				const resource_desc rd = dev->get_resource_desc(res);
+				if (describe)
+				{
+					char b[96];
+					snprintf(b, sizeof(b), " %c%u=%ux%u/%d%s", type == descriptor_type::shader_resource_view ? 't' : 'u', reg, rd.texture.width, rd.texture.height,
+						static_cast<int>(vd.format), (rd.usage & resource_usage::render_target) != 0 ? "/rt" : "");
+					text += b;
+				}
+				if (rd.type == resource_type::texture_2d)
+					fn(res, vd, rd);
+			}
+		};
+		visit(descriptor_type::shader_resource_view, pi.srvs, [&](resource res, const resource_view_desc &vd, const resource_desc &rd) {
+			if ((vd.format != format::r16g16b16a16_unorm && vd.format != format::r16g16_unorm) || (rd.usage & resource_usage::render_target) == 0)
+				return;
+			velocity_any = true;
+			if (velocity.handle == 0 && rd.texture.width == want.x && rd.texture.height == want.y)
+			{
+				velocity = res;
+				velocity_vd = vd;
+			}
+		});
+		if (velocity.handle != 0 || describe)
+			visit(descriptor_type::unordered_access_view, pi.uavs, [&](resource, const resource_view_desc &vd, const resource_desc &rd) {
+				dilated |= (vd.format == format::r16g16_unorm || vd.format == format::r16g16_float) && rd.texture.width == want.x && rd.texture.height == want.y;
+			});
+		if (describe && !known.described.exchange(true))
+		{
+			uint32_t left = g_describe_left.load();
+			while (left != 0 && !g_describe_left.compare_exchange_weak(left, left - 1)) {}
+			if (left != 0)
+				logf("raw motion: candidate %016llx:%s", static_cast<unsigned long long>(pi.hash), text.c_str());
+		}
+		if (velocity.handle == 0 || !dilated)
+		{
+			if (!velocity_any || velocity.handle != 0)   // not just another resolution
+				known.misses.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (!known.matched.exchange(true))
+			logf("raw motion: found TSR DilateVelocity shader %016llx, velocity %ux%u (format %d)", static_cast<unsigned long long>(pi.hash), want.x, want.y, static_cast<int>(velocity_vd.format));
+
+		std::lock_guard<std::mutex> lock(g_mutex);
+		if (g_engine == nullptr || g_engine->failed())
+			return;
+		if (g_engine->capture_velocity(cmd, velocity, velocity_vd))
+		{
+			g_last_capture = g_updates;
+			restore_state(cmd, st);
+		}
+	}
+
 	// ---- TSR UpdateHistory ---------------------------------------------------------------------
 	bool on_update_history(command_list *cmd, cmd_state &st, const pipeline_info &pi, const config &cfg)
 	{
@@ -308,6 +394,9 @@ namespace
 			return false;
 		}
 		in.extent = texture_size(dev, in.color);
+		g_input_w = in.extent.x;
+		g_input_h = in.extent.y;
+		g_want_velocity = cfg.raw_motion;
 
 		uint8_t cb[cb_update::size];
 		const cb_result cbr = read_cbv(dev, st, 0, cb, sizeof(cb), cb_update::has_translucency + 4, [&](const uint8_t *c) {
@@ -402,7 +491,7 @@ namespace
 
 		fg_inputs fg;
 		const bool want_fg = framegen_enabled();
-		const bool have_view = (want_fg || cfg.pre_exposure || g_engine->active() == backend::fsr) && read_view(dev, st, fg);
+		const bool have_view = (want_fg || cfg.pre_exposure || cfg.raw_motion || g_engine->active() == backend::fsr) && read_view(dev, st, fg);
 		float pre_exposure = 0;
 		if (have_view)
 		{
@@ -412,6 +501,17 @@ namespace
 			pre_exposure = cfg.pre_exposure ? read_pre_exposure(fg, in) : 0.0f;
 			if (pre_exposure > 0)
 				in.pre_exposure = pre_exposure;
+			std::memcpy(in.clip_to_prev, fg.view + view_ub::clip_to_prev_clip / 4, sizeof(in.clip_to_prev));
+			in.has_clip_to_prev = std::all_of(std::begin(in.clip_to_prev), std::end(in.clip_to_prev), [](float f) { return std::isfinite(f); }) &&
+				std::any_of(std::begin(in.clip_to_prev), std::end(in.clip_to_prev), [](float f) { return f != 0; });
+		}
+		++g_updates;
+		if (!cfg.raw_motion)
+			g_last_capture = g_updates;
+		else if (g_updates - g_last_capture == 600)
+		{
+			logf("raw motion: the game's velocity wasn't found for 600 frames, TSR's is used. Compute passes with several textures (register=size/format):");
+			g_describe_left = 120;
 		}
 		status_update([&](status &s) { s.pre_exposure = pre_exposure; });
 
@@ -513,6 +613,12 @@ namespace
 		pipeline_info pi;
 		if (!pipeline_lookup(st->pso, pi))
 			return false;   // not a TSR pipeline (the fast path for every other dispatch)
+		if (pi.kind == pass_kind::dilate_candidate)
+		{
+			if (g_want_velocity.load(std::memory_order_relaxed))
+				on_dilate_candidate(cmd, *st, pi);
+			return false;
+		}
 
 		config_poll();
 		const config cfg = config_get();
@@ -523,6 +629,7 @@ namespace
 			if (g_was_enabled)
 				logf("disabled in AincradDLSS.ini, TSR runs");
 			g_was_enabled = false;
+			g_want_velocity = false;
 			g_pending.valid = false;
 			set_problem("Turned off (enabled = off)");
 			return false;
@@ -556,7 +663,7 @@ namespace
 			const pass_kind kind = classify(info);
 			if (kind == pass_kind::tsr_update_history)
 				status_update([](status &s) { s.tsr_found = true; });
-			if (kind != pass_kind::other)
+			if (kind != pass_kind::other && kind != pass_kind::dilate_candidate)
 				logf("found %s shader %016llx (%zu bytes)", pass_name(kind), static_cast<unsigned long long>(info.hash), sd.code_size);
 		}
 	}
@@ -581,6 +688,7 @@ namespace
 	{
 		depth_end_frame();
 		diag_on_present();
+		diag_crowd_on_present();
 		std::lock_guard<std::mutex> lock(g_mutex);
 		if (g_engine != nullptr)
 			g_engine->on_present(reinterpret_cast<ID3D12CommandQueue *>(queue->get_native()));

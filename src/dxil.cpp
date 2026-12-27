@@ -97,8 +97,15 @@ namespace adlss
 
 	pass_kind classify(const shader_info &info)
 	{
-		if (!info.valid || info.threads[0] != 32 || info.threads[1] != 1 || info.threads[2] != 1)
+		if (!info.valid || info.threads[2] != 1)
 			return pass_kind::other;
+		if (info.threads[0] != 32 || info.threads[1] != 1)
+		{
+			uint32_t srvs, uavs;
+			texture_registers(info, srvs, uavs);
+			const auto several = [](uint32_t m) { return (m & (m - 1)) != 0; };
+			return info.threads[0] * info.threads[1] >= 16 && several(srvs) && several(uavs) ? pass_kind::dilate_candidate : pass_kind::other;
+		}
 
 		static const std::vector<reg> update_history = make({
 			{ 'b', 0, 0 }, { 'b', 0, 1 }, { 's', 1000, 3 },
@@ -116,12 +123,22 @@ namespace adlss
 		return pass_kind::other;
 	}
 
+	void texture_registers(const shader_info &info, uint32_t &srvs, uint32_t &uavs)
+	{
+		srvs = uavs = 0;
+		for (const psv_binding &b : info.bindings)
+			if (b.space == 0 && (b.type == 3 || b.type == 6))   // typed: textures, not structured or raw buffers
+				for (uint32_t i = b.lower; i <= b.upper && i < 32; ++i)
+					(b.type == 3 ? srvs : uavs) |= 1u << i;
+	}
+
 	const char *pass_name(pass_kind k)
 	{
 		switch (k)
 		{
 		case pass_kind::tsr_update_history: return "TSR UpdateHistory";
 		case pass_kind::tsr_resolve_candidate: return "TSR Resolve (candidate)";
+		case pass_kind::dilate_candidate: return "TSR DilateVelocity (candidate)";
 		default: return "other";
 		}
 	}

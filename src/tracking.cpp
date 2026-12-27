@@ -17,6 +17,11 @@ namespace adlss
 		pi.hash = info.hash;
 		if (pi.kind == pass_kind::other)
 			return;   // only TSR pipelines are tracked
+		if (pi.kind == pass_kind::dilate_candidate)
+		{
+			texture_registers(info, pi.srvs, pi.uavs);
+			pi.candidate = std::make_shared<candidate_state>();
+		}
 
 		std::unique_lock<std::shared_mutex> lock(s_pipe_mutex);
 		s_pipes[p.handle] = std::move(pi);

@@ -45,4 +45,6 @@ namespace adlss
 	void diag_log_setup(ID3D12Device *device);
 	// Watches for the UE4SS script's sign of life. Call once per presented frame.
 	void diag_on_present();
+	// Changes the crowd's swap distance when the UE4SS script asks (crowd_distance). Call once per presented frame.
+	void diag_crowd_on_present();
 }

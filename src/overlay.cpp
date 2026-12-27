@@ -42,7 +42,20 @@ namespace adlss
 		{
 			ImGui::SameLine();
 			ImGui::TextDisabled("(?)");
-			ImGui::SetItemTooltip("%s", text);
+			if (!ImGui::BeginItemTooltip())
+				return;
+			// A tooltip doesn't wrap by itself: one long line would run off the screen
+			ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 32.0f, ImGui::GetIO().DisplaySize.x * 0.9f));
+			ImGui::TextUnformatted(text);
+			ImGui::PopTextWrapPos();
+			ImGui::EndTooltip();
+		}
+
+		void colored_wrapped(const ImVec4 &color, const char *text)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, color);
+			ImGui::TextWrapped("%s", text);
+			ImGui::PopStyleColor();
 		}
 
 		void draw_status()
@@ -79,6 +92,14 @@ namespace adlss
 					ImGui::TextDisabled("The game's exposure: %.3f", s.pre_exposure);
 				else
 					ImGui::TextDisabled("The game's exposure: %s", config_get().pre_exposure ? "NOT found" : "not used (off under Advanced)");
+				if (!config_get().raw_motion)
+					ImGui::TextDisabled("Motion data: TSR's");
+				else if (!s.raw_motion)
+					ImGui::TextColored(amber, "Motion data: the raw one wasn't found, using TSR's");
+				else if (s.raw_match >= 0)
+					ImGui::TextDisabled("Motion data: raw (agrees with TSR's on %.0f%% of moving pixels)", s.raw_match * 100.0f);
+				else
+					ImGui::TextDisabled("Motion data: raw");
 			}
 			else if (s.dlss_failed)
 			{
@@ -123,9 +144,7 @@ namespace adlss
 				c.frame_gen = modes[index];
 				changed = true;
 			}
-			help("Inserts generated frames between the game's frames (2x, 3x or 4x the frame rate; Dynamic picks per frame to reach your refresh rate). FSR always does 2x and works best from 60 game frames per second up. "
-				"Turning it on needs a game restart if it was off when the game started. Everything else switches live. "
-				"Frame limiters (ReLimiter, Display Commander) can fight with it: if the game stutters, turn their limiting off.");
+			help("Adds generated frames between the game's own, for smoother motion: 2x, 3x or 4x the frame rate. Dynamic picks the multiplier that suits your refresh rate.\n\nFSR always does 2x and works best from 60 game frames per second up.\n\nTurning it on needs a game restart if it was off when the game started. If the game stutters, turn off limits in other tools (ReLimiter, Display Commander).");
 
 			{
 				const char *const kinds[] = { "Automatic", "NVIDIA DLSS", "AMD FSR" };
@@ -151,8 +170,7 @@ namespace adlss
 					c.fps_limit = lim_index == 0 ? -1 : lim_index == 1 ? 0 : 160;
 					changed = true;
 				}
-				help("Caps the frames on screen while frame generation runs. Above your refresh rate G-Sync and FreeSync stop working and motion looks uneven, so Auto keeps it just under. "
-					"Set Off if ReLimiter (or another limiter) caps the frame rate instead; don't use two at once.");
+				help("Caps the frames on screen while frame generation runs. Auto keeps it just under your refresh rate, so G-Sync and FreeSync keep working.\n\nUse Off if another tool already limits the frame rate. Don't use two limits at once.");
 				if (lim_index == 2)
 				{
 					static int custom = 160;
@@ -172,7 +190,7 @@ namespace adlss
 			if (f.restart_needed)
 				ImGui::TextColored(amber, "Restart the game to start frame generation.");
 			else if (!f.problem.empty() && f.wanted)
-				ImGui::TextColored(red, "Frame generation unavailable: %s", f.problem.c_str());
+				colored_wrapped(red, ("Frame generation unavailable: " + f.problem).c_str());
 			else if (f.started && f.running)
 				ImGui::TextColored(green, "%s frame generation is active: %u frames shown per rendered frame", f.name.c_str(), f.presented_per_frame);
 			else if (f.started && f.wanted)
@@ -190,14 +208,19 @@ namespace adlss
 			if (f.started && f.limit_fps > 0)
 				ImGui::TextDisabled("Limited to %.0f FPS on screen (display %u Hz)", f.limit_fps, f.refresh_hz);
 			if (f.started && !f.note.empty())
-				ImGui::TextDisabled("FSR is used because DLSS isn't available: %s", f.note.c_str());
+				colored_wrapped(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), ("FSR is used because DLSS isn't available: " + f.note).c_str());
 			if (f.started && f.fsr)
 			{
 				if (c.frame_gen > 2)
 					ImGui::TextDisabled("FSR frame generation only does 2x");
 			}
 			else if (f.started && f.max_generated > 0)
-				ImGui::TextDisabled("Up to %ux on this GPU, Dynamic %s", f.max_generated + 1, f.dynamic_supported ? "supported" : "not supported");
+			{
+				if (c.dynamic_steady)
+					ImGui::TextDisabled("Up to %ux on this GPU", f.max_generated + 1);
+				else
+					ImGui::TextDisabled("Up to %ux on this GPU, NVIDIA's Dynamic %s", f.max_generated + 1, f.dynamic_supported ? "supported" : "not supported");
+			}
 		}
 
 		// Render scale: the named DLSS modes plus "custom" for any other percentage
@@ -233,9 +256,7 @@ namespace adlss
 				c.render_scale = scale_index < 6 ? k_scales[scale_index] : (c.render_scale == 0 ? 75 : c.render_scale);
 				changed = true;
 			}
-			help("How much of your resolution the game renders before the upscaler enlarges it. "
-				"Game setting renders as much as the game does with TSR, normally 73% at 1080p, 61% at 1440p and 50% at 4K. A higher scale looks sharper but costs frame rate. "
-				"Applied through the UE4SS script a couple of seconds after you change it.");
+			help("How much of your resolution the game renders before the upscaler enlarges it. Higher looks sharper but costs frame rate.\n\nGame setting is the same as with TSR: normally 73% at 1080p, 61% at 1440p and 50% at 4K.\n\nTakes a couple of seconds to change.");
 			if (scale_index == 6)
 			{
 				static int custom = 75;
@@ -272,6 +293,9 @@ namespace adlss
 				help("Tells FSR 3 where particles, glass and other see-through effects are, so it leans less on earlier frames there. FSR 4 doesn't need it.");
 			}
 
+			changed |= ImGui::Checkbox("Raw motion data", &c.raw_motion);
+			help("On: the upscaler gets the game's own motion data, as NVIDIA and AMD ask.\nOff: it gets TSR's version, as up to v0.21.\n\nUsually looks about the same. Switches live.");
+
 			{
 				static int sharp = 0;
 				if (!ImGui::IsAnyItemActive())
@@ -285,9 +309,7 @@ namespace adlss
 				help("Sharpening after DLSS or FSR. Contrast-adaptive, so edges are sharpened without halos. Around 20-40 is a gentle amount; 0 = off.");
 
 				changed |= ImGui::Checkbox("Automatic texture mip bias", &c.mip_bias_auto);
-				help("The mip bias NVIDIA and AMD recommend: log2(render width / output width) - 1, so it follows the render scale "
-					"(DLAA -1, Quality about -1.6, Balanced -1.8, Performance -2, Ultra Performance -2.6). Textures stay as detailed as at native resolution. "
-					"Applied by the UE4SS script within a couple of seconds.");
+				help("Keeps textures as detailed as at native resolution. Uses the value NVIDIA and AMD recommend, which follows the render scale (Quality about -1.6, Performance -2).");
 				if (c.mip_bias_auto)
 				{
 					const status s = status_get();
@@ -306,8 +328,7 @@ namespace adlss
 						c.mip_bias = std::round(bias * 20.0f) / 20.0f;
 						changed = true;
 					}
-					help("Added to the mip bias Unreal already derives from the render scale (r.ViewTextureMipBias.Offset). Unreal's default is -0.3, and the total never goes below -2. "
-						"Negative = sharper, more detailed textures but more shimmer; positive = softer.");
+					help("Negative = sharper, more detailed textures, but more shimmer. Positive = softer.\n\nUnreal's default is -0.3. It's added to what Unreal derives from the render scale, and the total never goes below -2.");
 				}
 			}
 
@@ -315,7 +336,7 @@ namespace adlss
 
 			ImGui::SeparatorText("Smooth motion");
 			changed |= ImGui::Checkbox("Update your character every frame", &c.character_full_tick);
-			help("The game updates your character at most 60 times a second, and that's where mouse look is applied. Above 60 FPS the camera turn skips frames, which shows as judder while panning. Applied by the UE4SS script within a few seconds.");
+			help("The game updates your character at most 60 times a second, and turns the camera at the same time. Above 60 FPS that shows as judder while you look around. This removes it.");
 			changed |= ImGui::Checkbox("Turn off Unreal's mouse smoothing", &c.mouse_smoothing_off);
 			help("Unreal's built-in mouse smoothing can make camera turns uneven with high-rate mice. Applied by the UE4SS script within a few seconds.");
 
@@ -328,8 +349,7 @@ namespace adlss
 					c.motion_blur = blur;
 					changed = true;
 				}
-				help("Unreal blurs each frame along how things moved, the camera included. Frame generation copies that blur into the frames it adds, "
-					"so fast camera turns look soft. Off = sharpest; Custom = your own strength (below). Applied by the UE4SS script within a few seconds.");
+				help("Frame generation copies the game's motion blur into the frames it adds, so fast camera turns look soft.\n\nOff = sharpest. Custom = your own strength.");
 				if (c.motion_blur == 2)
 				{
 					static int amount = 25;
@@ -347,15 +367,30 @@ namespace adlss
 
 			ImGui::SeparatorText("Ghosting (experimental)");
 			changed |= ImGui::Checkbox("Motion data for animated characters", &c.face_motion);
-			help("Asks the game to give every character's animation proper motion data, so the upscaler can follow faces and limbs instead of smearing them. Applied by the UE4SS script within a few seconds, and undone the same way. Won't help faces animated by swapping textures.");
+			help("Gives the upscaler better motion data for every animated character, so faces and limbs may smear less. Experimental. Won't help faces animated by swapping textures.");
+			ImGui::SeparatorText("Distant townspeople (optional, costs FPS)");
+			changed |= ImGui::Checkbox("Detailed townspeople further away (costs FPS)", &c.crowd_detail);
+			help("Townspeople far away turn into rough stand-ins that smear when they move. This keeps the full characters visible further out, so they look cleaner.\n\nIt lowers your FPS in towns, because the game has more characters to animate and draw. Off by default. If your FPS drops too much, pick a shorter distance or turn it off.");
+			if (c.crowd_detail)
+			{
+				static int metres = 80;
+				if (!ImGui::IsAnyItemActive())
+					metres = c.crowd_distance;
+				ImGui::SliderInt("Full characters up to", &metres, 40, 120, "%d m");
+				if (ImGui::IsItemDeactivatedAfterEdit())
+				{
+					c.crowd_distance = std::max(40, std::min(120, metres));
+					changed = true;
+				}
+				help("How far away townspeople stay full characters. Further looks better and costs more FPS. The game itself never goes beyond 40 m.\n\nTakes up to about 15 seconds to change. Some faces can still smear: that comes from the game.");
+			}
+			changed |= ImGui::Checkbox("Smoother arms and legs on distant townspeople (may cost FPS)", &c.limb_motion);
+			help("From about 20 m away the game no longer tells DLSS or FSR how a townsperson's arms and legs move, so they smear while walking. This turns that information back on.\n\nOff by default, because it may cost a little FPS in towns. Expect one short hitch when you switch it.\n\nNeeds a recent UE4SS: if this does nothing, update UE4SS.");
 
 			if (ImGui::CollapsingHeader("Advanced"))
 			{
 				changed |= ImGui::Checkbox("Keep frame generation loaded while it's off (costs FPS while FG is off)", &c.fg_keep_loaded);
-				help("Lets you turn frame generation on from this menu without restarting the game. "
-					"If you play with frame generation on, this setting makes no difference to your frame rate, because it's loaded anyway. "
-					"If you play with it off, this lowers your frame rate for nothing: 159 instead of 175 FPS on an RTX 5080 at 3440x1440. "
-					"Takes effect after restarting the game.");
+				help("Lets you turn frame generation on from this menu without restarting the game.\n\nCosts FPS while frame generation is off: 159 instead of 175 on an RTX 5080 at 3440x1440. Makes no difference while it's on.\n\nTakes effect after restarting the game.");
 
 				changed |= ImGui::Checkbox("Keep the HUD out of generated frames", &c.fg_hudless);
 				help("Gives frame generation a copy of each frame taken just before the game draws its HUD, so menus, health bars and text "
@@ -363,7 +398,7 @@ namespace adlss
 				changed |= ImGui::Checkbox("Auto exposure", &c.auto_exposure);
 				help("Let the upscaler work out exposure itself. Recommended on: Unreal's scene colour is HDR.");
 				changed |= ImGui::Checkbox("Follow the game's exposure changes", &c.pre_exposure);
-				help("Tells the upscaler how bright Unreal has already made each frame, as NVIDIA and AMD ask. Earlier frames then still match while the game's exposure adapts, for example when you walk from a cave into daylight. Switches live.");
+				help("Tells the upscaler how bright the game has made each frame, as NVIDIA and AMD ask. Avoids ghosting while the brightness adapts, for example when you walk from a cave into daylight. Switches live.");
 				changed |= ImGui::Checkbox("TSR history at 100%", &c.tsr_history_100);
 				help("Sets r.TSR.History.ScreenPercentage 100 through UE4SS. Saves VRAM and keeps TSR to one pass. Takes effect in a couple of seconds.");
 				changed |= ImGui::Checkbox("Verbose log", &c.debug_log);
