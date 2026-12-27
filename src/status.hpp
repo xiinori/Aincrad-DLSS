@@ -24,6 +24,8 @@ namespace adlss
 		bool gpu_timed = false;          // the three below are known
 		float gpu_prep = 0, gpu_upscale = 0, gpu_output = 0;   // GPU milliseconds of our passes
 		float pre_exposure = 0;          // UE's, 0 = not known
+		bool raw_motion = false;         // the upscaler got the game's own motion vectors on the last frame
+		float raw_match = -1;            // share of moving pixels where they agree with TSR's, -1 = not measured yet
 		std::string problem;             // last reason TSR had to run instead
 		std::string script_problem;      // the UE4SS script isn't running, or is another version
 	};

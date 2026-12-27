@@ -8,10 +8,18 @@
 namespace adlss
 {
 	// ---- pipelines ---------------------------------------------------------------------------
+	// What earlier dispatches showed about a DilateVelocity candidate
+	struct candidate_state
+	{
+		std::atomic<uint32_t> misses{ 0 };
+		std::atomic<bool> matched{ false }, described{ false };
+	};
 	struct pipeline_info
 	{
 		pass_kind kind = pass_kind::other;
 		uint64_t hash = 0;
+		uint32_t srvs = 0, uavs = 0;                  // the candidate's texture registers
+		std::shared_ptr<candidate_state> candidate;   // only for dilate_candidate
 	};
 	void pipeline_register(pipeline p, const shader_info &info);
 	void pipeline_unregister(pipeline p);

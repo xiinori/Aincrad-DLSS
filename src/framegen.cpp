@@ -23,6 +23,7 @@
 #include "framegen.hpp"
 #include "diag.hpp"
 #include "fsr_framegen.hpp"
+#include "steady.hpp"
 #include "swap_proxy.hpp"
 #include "config.hpp"
 #include <dxgi1_6.h>
@@ -36,6 +37,7 @@
 #include <sl_reflex.h>
 #include <sl_security.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -68,6 +70,7 @@ namespace adlss
 			PFun_slDLSSGGetState *dlssg_get_state = nullptr;
 			PFun_slReflexSetOptions *reflex_set_options = nullptr;
 			PFun_slReflexSleep *reflex_sleep = nullptr;
+			PFun_slReflexGetState *reflex_get_state = nullptr;   // optional
 			PFun_slPCLSetMarker *pcl_marker = nullptr;
 			PFun_slFreeResources *free_resources = nullptr;   // optional
 		} g_sl;
@@ -119,7 +122,9 @@ namespace adlss
 		uint32_t g_tagged_run = 0;          // presents in a row with inputs
 		std::atomic<uint64_t> g_presents{ 0 }, g_tagged{ 0 }, g_hudless_tagged{ 0 };
 		bool g_hudless_last = false;
-		int g_applied = -1;                 // DLSS-G mode last set (-1 none, 0 off)
+		int g_applied = -1;                 // DLSS-G mode last set (-1 none, 0 off, 2 and up = the multiplier, or k_nvidia_dynamic)
+		constexpr int k_nvidia_dynamic = 100;
+		steady_multiplier g_steady;         // our own Dynamic: the multiplier it holds now
 		uint32_t g_max_generated = 1;
 		bool g_dynamic_supported = false, g_caps_known = false;
 		sl::DLSSGState g_state{};
@@ -290,6 +295,11 @@ namespace adlss
 				g_sl.pcl_marker(m, *g_token);
 		}
 
+		// Dynamic: ours (steady.hpp), or Streamline's own with dynamic_steady=0 on cards that have it
+		bool steady_dynamic() { return active_setting() == 5 && config_get().dynamic_steady; }
+		bool nvidia_dynamic() { return active_setting() == 5 && !config_get().dynamic_steady && g_dynamic_supported; }
+		int most_multiplier() { return int(g_max_generated) + 1; }
+
 		void set_frame_generation(bool on)
 		{
 			if (!g_sl.dlssg_set_options)
@@ -306,23 +316,102 @@ namespace adlss
 				}
 			}
 			int mode = on ? active_setting() : 0;   // 0 off, 2-4 = 2x-4x, 5 dynamic
-			if (mode == 5 && !g_dynamic_supported)
-				mode = 2;
-			if (mode >= 2 && mode <= 4 && uint32_t(mode - 1) > g_max_generated)
-				mode = int(g_max_generated) + 1;
+			if (mode == 5)
+				mode = steady_dynamic() ? g_steady.multiplier() : nvidia_dynamic() ? k_nvidia_dynamic : 2;
+			if (mode != k_nvidia_dynamic)
+				mode = std::min(mode, most_multiplier());
 			if (mode == g_applied)
 				return;
 			sl::DLSSGOptions o{};
-			o.mode = mode == 0 ? sl::DLSSGMode::eOff : mode == 5 ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
-			o.numFramesToGenerate = mode >= 2 && mode <= 4 ? uint32_t(mode - 1) : 1;
+			o.mode = mode == 0 ? sl::DLSSGMode::eOff : mode == k_nvidia_dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
+			o.numFramesToGenerate = mode >= 2 && mode != k_nvidia_dynamic ? uint32_t(mode - 1) : 1;
 			o.dynamicTargetFrameRate = 0;   // Dynamic: the display's refresh rate
 			o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
 			const sl::Result r = g_sl.dlssg_set_options(sl::ViewportHandle(0), o);
 			if (r != sl::Result::eOk)
 				logf("frame generation: slDLSSGSetOptions(mode %d) failed: %d", mode, int(r));
+			else if (mode == 0 || mode == k_nvidia_dynamic)
+				logf("frame generation %s", mode == 0 ? "paused" : "Dynamic (NVIDIA's)");
 			else
-				logf("frame generation %s", mode == 0 ? "paused" : mode == 5 ? "Dynamic" : mode == 2 ? "2x" : mode == 3 ? "3x" : "4x");
+				logf("frame generation %dx%s", mode, steady_dynamic() ? " (Dynamic)" : "");
 			g_applied = mode;
+		}
+
+		// Streamline stops generating while the game isn't the window in front, and starts again by itself.
+		// A player reported that Dynamic doesn't come back after tabbing out. So Dynamic is switched off
+		// while another window is in front, and switched on afresh once the game has been back for a few
+		// frames, the same way as after a menu or a loading screen.
+		bool g_dynamic_away = false;
+		uint32_t g_frames_back = 0;         // presents in a row with the game in front
+		bool dynamic_may_run()
+		{
+			if (!steady_dynamic() && !nvidia_dynamic())
+			{
+				g_dynamic_away = false;
+				return true;
+			}
+			DWORD process = 0;
+			if (const HWND front = GetForegroundWindow())
+				GetWindowThreadProcessId(front, &process);
+			if (process != GetCurrentProcessId())
+			{
+				if (!g_dynamic_away && log_gate("fg_away", 20, 0))
+					logf("frame generation: another window is in front, Dynamic waits");
+				g_dynamic_away = true;
+				g_frames_back = 0;
+				return false;
+			}
+			if (g_dynamic_away && ++g_frames_back < 10)
+				return false;
+			if (g_dynamic_away && log_gate("fg_back", 20, 0))
+				logf("frame generation: the game is in front again, Dynamic starts afresh");
+			g_dynamic_away = false;
+			return true;
+		}
+
+		// The most frames per second that suit the screen: just under its refresh rate, NVIDIA's G-Sync cap (0 = not known)
+		float refresh_cap()
+		{
+			return g_refresh_hz >= 50 ? float(g_refresh_hz) - float(g_refresh_hz) * float(g_refresh_hz) / 3600.0f : 0.0f;
+		}
+
+		// GPU time per game frame, from Reflex's reports on the last frames (0 = not known)
+		double gpu_ms_per_frame()
+		{
+			static sl::ReflexState state;   // large
+			state = {};
+			if (g_sl.reflex_get_state == nullptr || g_sl.reflex_get_state(state) != sl::Result::eOk || !state.latencyReportAvailable)
+				return 0;
+			uint64_t sum = 0;
+			uint32_t count = 0;
+			for (const sl::ReflexReport &r : state.frameReport)
+				if (r.gpuActiveRenderTimeUs != 0)
+				{
+					sum += r.gpuActiveRenderTimeUs;
+					++count;
+				}
+			return count != 0 ? double(sum) / count / 1000.0 : 0;
+		}
+
+		// Once per Present: our Dynamic looks at the frame rate, unless this frame says nothing about it
+		void update_steady(bool counts)
+		{
+			if (!steady_dynamic())
+			{
+				g_steady = {};   // off or a fixed multiplier: choosing Dynamic again starts at 2x
+				return;
+			}
+			if (!counts)
+			{
+				g_steady.pause();
+				return;
+			}
+			const int limit = config_get().fps_limit;
+			const double target = limit > 0 ? limit : refresh_cap();
+			const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			if (g_steady.frame(now, target, most_multiplier(), gpu_ms_per_frame) && log_gate("fg_steady", 200, 10))
+				logf("frame generation: Dynamic picks %dx (%.0f game frames per second, GPU %.1f ms per frame, %.0f wanted on screen, outside limit %.0f)",
+					g_steady.multiplier(), g_steady.fps(), g_steady.gpu_ms(), target, g_steady.outside_limit());
 		}
 
 		// Frame limit through Reflex. Over the refresh rate, G-Sync stops working and generated frames
@@ -338,18 +427,20 @@ namespace adlss
 				;   // the limit is for frame generation: none while it's off
 			else if (cfg > 0)
 				screen_fps = float(cfg);
-			else if (cfg < 0 && g_refresh_hz >= 50)
-				screen_fps = float(g_refresh_hz) - float(g_refresh_hz) * float(g_refresh_hz) / 3600.0f;   // NVIDIA's G-Sync cap
+			else if (cfg < 0)
+				screen_fps = refresh_cap();
 			uint32_t multiplier = 1;
-			if (g_applied >= 2 && g_applied <= 4)
+			if (g_applied >= 2 && g_applied != k_nvidia_dynamic)
 				multiplier = uint32_t(g_applied);
-			if (g_applied == 5)
+			if (g_applied == k_nvidia_dynamic || (g_dynamic_away && nvidia_dynamic()))
 				screen_fps = 0;   // Dynamic paces itself to the refresh rate
 			// Reflex limits the frames on screen when frame generation runs (Streamline accounts for the
 			// multiplier). The game's own cap counts game frames, so that one is divided by it.
 			const int fg_cfg = active_setting();
 			if (fg_cfg >= 2 && fg_cfg <= 4)
 				multiplier = uint32_t(fg_cfg);   // as configured, so pausing in menus doesn't move the cap
+			else if (steady_dynamic())
+				multiplier = uint32_t(std::min(g_steady.multiplier(), most_multiplier()));
 			const bool engine = config_get().fps_limit_engine;
 			write_engine_cap(engine && screen_fps > 0 ? screen_fps / float(multiplier) : 0.0f);
 			if (engine)
@@ -615,7 +706,9 @@ namespace adlss
 			// Resume only after 3 frames in a row with inputs, so a transition doesn't flicker it on and off.
 			g_tagged_run = g_last_tagged == g_frame ? g_tagged_run + 1 : 0;
 			const bool have_inputs = g_tagged_run > 0 && (g_applied > 0 || g_tagged_run >= 3);
-			set_frame_generation(config_get().enabled && have_inputs);
+			const bool may_run = dynamic_may_run();
+			update_steady(config_get().enabled && have_inputs && may_run && g_applied > 0);
+			set_frame_generation(config_get().enabled && have_inputs && may_run);
 			update_frame_limit();
 			free_memory_when_off();
 			if (g_sl.dlssg_get_state && g_presents % 30 == 0)
@@ -867,6 +960,7 @@ namespace adlss
 			feature_fn(sl::kFeatureDLSS_G, g_sl.dlssg_get_state, "slDLSSGGetState");
 			feature_fn(sl::kFeatureReflex, g_sl.reflex_set_options, "slReflexSetOptions");
 			feature_fn(sl::kFeatureReflex, g_sl.reflex_sleep, "slReflexSleep");
+			feature_fn(sl::kFeatureReflex, g_sl.reflex_get_state, "slReflexGetState");
 			feature_fn(sl::kFeaturePCL, g_sl.pcl_marker, "slPCLSetMarker");
 			if (!g_sl.dlssg_set_options || !g_sl.reflex_set_options || !g_sl.pcl_marker)
 				return error = "Streamline features missing (see the log)", false;

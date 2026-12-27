@@ -45,6 +45,10 @@ namespace adlss
 		"; earlier frames then still match when the game's exposure changes, for example going from a cave into daylight.\n"
 		"pre_exposure=1\n"
 		"\n"
+		"; 1 = give the upscaler the game's own (raw) motion data. 0 = the version TSR has already widened around moving\n"
+		"; objects, which is what the mod used up to v0.21. NVIDIA and AMD ask for the raw one. Switches live.\n"
+		"raw_motion=1\n"
+		"\n"
 		"; Sharpening after DLSS or FSR, 0-100 (0 = off). DLSS itself no longer sharpens, so this is our own\n"
 		"; contrast-adaptive sharpening (like AMD's RCAS). Around 20-40 is a gentle amount.\n"
 		"sharpness=0\n"
@@ -72,6 +76,16 @@ namespace adlss
 		"; (bPerBoneMotionBlur) and let deforming materials write motion (r.Velocity.EnableVertexDeformation).\n"
 		"; Can reduce ghosting on animated faces and bodies. 0 = leave the game's own settings.\n"
 		"face_motion=0\n"
+		"; Optional and off by default, because both cost FPS in towns. Applied by the UE4SS script.\n"
+		"; crowd_detail=1: townspeople far away turn into rough stand-ins (from 30-40 m on) that smear when they move.\n"
+		"; This keeps the full characters visible further out. crowd_distance = how far, in metres, 40-120: further looks\n"
+		"; better and costs more FPS. The game itself never goes beyond 40.\n"
+		"crowd_detail=0\n"
+		"crowd_distance=80\n"
+		"; limb_motion=1: from about 20 m away the game no longer tells the upscaler how arms and legs move, so they\n"
+		"; smear while walking. This turns that back on. May cost some FPS. Needs a recent UE4SS (UE4SS.log says so if\n"
+		"; yours is too old).\n"
+		"limb_motion=0\n"
 		"\n"
 		"; Applied by the UE4SS script. 1 = update your character every frame. The game updates it at most 60\n"
 		"; times a second and applies mouse look there, so above 60 FPS the camera turn skips frames (judder).\n"
@@ -88,6 +102,10 @@ namespace adlss
 		"; Frame generation: off, 2x, 3x, 4x or dynamic. FSR Frame Generation always does 2x. Turning it on needs a\n"
 		"; game restart, unless it was on when the game started or fg_keep_loaded=1 below. Everything else switches live.\n"
 		"frame_gen=off\n"
+		"\n"
+		"; 1 = dynamic picks the multiplier from the average frame rate and changes it rarely. 0 = NVIDIA's own dynamic\n"
+		"; mode, which picks again every frame (only on cards and drivers that have it). Not in the menu. Switches live.\n"
+		"dynamic_steady=1\n"
 		"\n"
 		"; Which frame generation: auto (DLSS on RTX 40/50 cards, FSR on everything else), dlss or fsr. DLSS needs\n"
 		"; Windows' Hardware-accelerated GPU scheduling. Works with either upscaler. Takes effect after a restart.\n"
@@ -221,6 +239,7 @@ namespace adlss
 			else if (key == "render_preset") c.render_preset = parse_preset(val);
 			else if (key == "auto_exposure") c.auto_exposure = ival != 0;
 			else if (key == "pre_exposure") c.pre_exposure = ival != 0;
+			else if (key == "raw_motion") c.raw_motion = ival != 0;
 			else if (key == "sharpness") c.sharpness = std::max(0, std::min(100, ival));
 			else if (key == "mip_bias")
 			{
@@ -237,11 +256,15 @@ namespace adlss
 			else if (key == "debug_log") c.debug_log = ival != 0;
 			else if (key == "tsr_history_100") c.tsr_history_100 = ival != 0;
 			else if (key == "face_motion") c.face_motion = ival != 0;
+			else if (key == "crowd_detail") c.crowd_detail = ival != 0;
+			else if (key == "crowd_distance") c.crowd_distance = std::max(40, std::min(120, ival));
+			else if (key == "limb_motion") c.limb_motion = ival != 0;
 			else if (key == "character_full_tick") c.character_full_tick = ival != 0;
 			else if (key == "mouse_smoothing_off") c.mouse_smoothing_off = ival != 0;
 			else if (key == "motion_blur") { const std::string v = lower(val); c.motion_blur = v == "off" || v == "0" ? 1 : (v == "custom" || v == "reduced") ? 2 : 0; }
 			else if (key == "motion_blur_amount") c.motion_blur_amount = std::max(0, std::min(100, ival));
 			else if (key == "frame_gen") c.frame_gen = parse_frame_gen(val);
+			else if (key == "dynamic_steady") c.dynamic_steady = ival != 0;
 			else if (key == "fg_method") { const std::string v = lower(val); c.fg_method = v == "dlss" ? fg_choice::dlss : v == "fsr" ? fg_choice::fsr : fg_choice::automatic; }
 			else if (key == "fg_preload") c.fg_preload = lower(val) == "off" || val == "0" ? std::string() : val;
 			else if (key == "fg_hudless") c.fg_hudless = ival != 0;
@@ -251,9 +274,9 @@ namespace adlss
 		fclose(f);
 
 		s_config = c;
-		logf("config: enabled=%d upscaler=%s render_scale=%d render_preset=%d auto_exposure=%d jitter_sign=(%g,%g) mv=%s translucency=%d half_res=%d frame_gen=%s (%s) debug=%d",
+		logf("config: enabled=%d upscaler=%s render_scale=%d render_preset=%d auto_exposure=%d jitter_sign=(%g,%g) mv=%s translucency=%d half_res=%d raw_motion=%d frame_gen=%s (%s) debug=%d",
 			c.enabled, upscaler_name(c.upscaler), c.render_scale, c.render_preset, c.auto_exposure, c.jitter_sign_x, c.jitter_sign_y,
-			c.mv_gamma ? "gamma" : "linear", c.composite_translucency, c.fill_half_res, frame_gen_name(c.frame_gen), fg_method_name(c.fg_method), c.debug_log);
+			c.mv_gamma ? "gamma" : "linear", c.composite_translucency, c.fill_half_res, c.raw_motion, frame_gen_name(c.frame_gen), fg_method_name(c.fg_method), c.debug_log);
 		return true;
 	}
 
@@ -304,7 +327,7 @@ namespace adlss
 	static void remove_obsolete_keys_locked()
 	{
 		static const char *const obsolete[] = { "bias_mask", "bias_mask_strength", "show_mask", "camera_smoothing", "camera_lag_off",
-			"fps_limit_engine", "fg_game_thread", "film_grain_off", "chromatic_aberration_off", "tsr_light",
+			"fps_limit_engine", "fg_game_thread", "film_grain_off", "chromatic_aberration_off", "tsr_light", "distant_motion", "crowd_motion",
 			"fg_load_always" };   // replaced by fg_keep_loaded: it was 1 in every ini by default, and costs frame rate
 		std::vector<std::string> lines;
 		bool removed = false;
@@ -433,6 +456,7 @@ namespace adlss
 			{ "render_preset", preset_name(c.render_preset) },
 			{ "auto_exposure", c.auto_exposure ? "1" : "0" },
 			{ "pre_exposure", c.pre_exposure ? "1" : "0" },
+			{ "raw_motion", c.raw_motion ? "1" : "0" },
 			{ "sharpness", std::to_string(c.sharpness) },
 			{ "mip_bias", c.mip_bias_auto ? std::string("auto") : mip_bias_str(c.mip_bias) },
 			{ "jitter_sign_x", c.jitter_sign_x < 0 ? "-1" : "1" },
@@ -441,6 +465,9 @@ namespace adlss
 			{ "composite_translucency", c.composite_translucency ? "1" : "0" },
 			{ "fill_half_res", c.fill_half_res ? "1" : "0" },
 			{ "face_motion", c.face_motion ? "1" : "0" },
+			{ "crowd_detail", c.crowd_detail ? "1" : "0" },
+			{ "crowd_distance", std::to_string(c.crowd_distance) },
+			{ "limb_motion", c.limb_motion ? "1" : "0" },
 			{ "character_full_tick", c.character_full_tick ? "1" : "0" },
 			{ "mouse_smoothing_off", c.mouse_smoothing_off ? "1" : "0" },
 			{ "motion_blur", c.motion_blur == 1 ? "off" : c.motion_blur == 2 ? "custom" : "game" },

@@ -12,6 +12,9 @@
 //
 // The resolve signature is generic, so a resolve candidate is only treated as TSR's when its t0 is
 // the texture the UpdateHistory pass just wrote (checked at dispatch time).
+//
+// DilateVelocity (it reads the game's own velocity texture) has no binding list we know, so anything that reads
+// and writes several textures is a candidate, and main.cpp looks at the textures themselves at dispatch time.
 #pragma once
 #include <cstdint>
 #include <cstddef>
@@ -24,6 +27,7 @@ namespace adlss
 		other = 0,
 		tsr_update_history,
 		tsr_resolve_candidate,
+		dilate_candidate,
 	};
 
 	struct psv_binding
@@ -45,6 +49,8 @@ namespace adlss
 	shader_info parse_dxil(const void *code, size_t size);
 	pass_kind classify(const shader_info &info);
 	const char *pass_name(pass_kind k);
+	// Registers (space 0, 0-31) of the textures a shader reads and writes, one bit each
+	void texture_registers(const shader_info &info, uint32_t &srvs, uint32_t &uavs);
 
 	inline bool is_srv(uint32_t t) { return t >= 3 && t <= 5; }
 	inline bool is_uav(uint32_t t) { return t >= 6 && t <= 9; }

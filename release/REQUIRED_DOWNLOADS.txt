@@ -18,7 +18,8 @@ have to be installed with their own installer. Get each one from its official so
 2. UE4SS for Echoes of Aincrad  (required: render scale, mip bias, motion blur, judder fixes,
    frame rate cap)
    Get it from:  https://www.nexusmods.com/echoesofaincrad/mods/7   ("UE4SS" by eluwave)
-     A free Nexus Mods account is needed to download.
+     A free Nexus Mods account is needed to download. Use version 1.2.1 or newer: the optional setting
+     "Smoother arms and legs on distant townspeople" may not work with older ones.
    Install:  put the "ue4ss" folder and dwmapi.dll into
      ...\Echoes of Aincrad\EchoesofAincrad\Binaries\Win64
    Why not included: it is a modified UE4SS with game-specific signatures, and its author does not

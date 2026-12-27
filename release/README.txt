@@ -1,4 +1,4 @@
-Aincrad DLSS 0.21.2
+Aincrad DLSS 0.22.3
 =================
 
 Replaces Echoes of Aincrad's built-in upscaler (Unreal TSR) with NVIDIA DLSS or AMD FSR, so it works
@@ -62,8 +62,16 @@ upscaler is running (green) and has every setting:
 - DLSS preset (K, the transformer model, is recommended)
 - Sharpness and texture mip bias (Auto is recommended)
 - Frame generation (Off, 2x, 3x, 4x, Dynamic; FSR does 2x), its type and its frame rate limit
+  Dynamic picks the multiplier for your refresh rate and changes it only when needed.
 - Keep the HUD out of generated frames
 - Smooth motion fixes and motion blur
+- Distant townspeople: two optional settings that make people far away in towns smear less. Both are off,
+  because they cost frame rate:
+  - "Detailed townspeople further away" keeps the full characters visible for longer, instead of the rough
+    stand-ins the game shows from 30-40 m on. The further you set it, the more FPS it costs in towns.
+  - "Smoother arms and legs on distant townspeople" stops arms and legs from smearing from about 20 m on.
+    It costs less, and needs a recent UE4SS.
+  Some faces can still smear. That comes from the game.
 
 Settings are saved to EchoesofAincrad\Binaries\Win64\AincradDLSS.ini, which the mod creates at the
 first start. You can also edit that file while the game runs.

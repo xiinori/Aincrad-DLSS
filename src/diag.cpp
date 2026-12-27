@@ -1,5 +1,6 @@
 #include "diag.hpp"
 #include "status.hpp"
+#include "crowd_memory.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -381,5 +382,92 @@ namespace adlss
 		}
 		logf("setup: UE4SS script is NOT running after a minute: %s", why.c_str());
 		status_update([&](status &s) { s.script_problem = "The mod's UE4SS script isn't running: " + why + ". Without it the render scale and the smooth motion settings do nothing."; });
+	}
+
+	namespace
+	{
+		bool crowd_read(uint64_t address, void *to, size_t size)
+		{
+			SIZE_T n = 0;
+			return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(uintptr_t(address)), to, size, &n) && n == size;
+		}
+		bool crowd_write(uint64_t address, const void *from, size_t size)
+		{
+			SIZE_T n = 0;
+			return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void *>(uintptr_t(address)), from, size, &n) && n == size;
+		}
+	}
+
+	// UE4SS scripts can't reach past the first entry of the game's fixed-size arrays, so the script asks for a longer
+	// crowd swap distance through AincradDLSS.crowd.txt, and only switches to the changed quality set once
+	// AincradDLSS.crowd_ok.txt says it was written. See crowd_memory.hpp.
+	void diag_crowd_on_present()
+	{
+		static std::mutex mutex;
+		static uint64_t next = 0;
+		static std::string last_problem;
+		std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+		if (!lock.owns_lock())
+			return;
+		const uint64_t now = GetTickCount64();
+		if (now < next)
+			return;
+		next = now + 1000;
+
+		const std::wstring path = module_dir() + L"AincradDLSS.crowd.txt";
+		WIN32_FILE_ATTRIBUTE_DATA d = {};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d))
+			return;
+		static const uint64_t started = process_start();
+		if (((uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime) < started)
+		{
+			DeleteFileW(path.c_str());   // from an earlier launch, those addresses mean nothing now
+			return;
+		}
+		crowd_request r;
+		int id = 0;
+		bool complete = false;
+		if (FILE *const f = _wfopen(path.c_str(), L"r"))
+		{
+			char line[96];
+			while (fgets(line, sizeof(line), f) != nullptr)
+			{
+				unsigned long long a = 0;
+				if (sscanf(line, "trait=%llx", &a) == 1) r.trait = a;
+				else if (sscanf(line, "struct=%llx", &a) == 1) r.fragment_struct = a;
+				else if (sscanf(line, "subsystem=%llx", &a) == 1) r.subsystems.push_back(a);
+				else if (sscanf(line, "id=%d", &id) == 1 || sscanf(line, "slot=%d", &r.slot) == 1 ||
+					sscanf(line, "distance=%d", &r.distance) == 1 || sscanf(line, "count=%d", &r.count) == 1) {}
+				complete |= strncmp(line, "end", 3) == 0;
+			}
+			fclose(f);
+		}
+		if (!complete)
+			return;   // caught it half written: next check
+
+		const crowd_result result = crowd_apply(r, { crowd_read, crowd_write });
+		if (result.written == 0 || !result.problem.empty())
+		{
+			// The script withdraws the request if this goes on for long
+			if (result.problem != last_problem)
+				logf("crowd: not changed yet: %s", result.problem.c_str());
+			last_problem = result.problem;
+			return;
+		}
+		last_problem.clear();
+		DeleteFileW(path.c_str());
+		if (FILE *const f = _wfopen((module_dir() + L"AincradDLSS.crowd_ok.txt").c_str(), L"w"))
+		{
+			fprintf(f, "id=%d\n", id);
+			fclose(f);
+		}
+		if (r.distance > 0)
+			logf("crowd: quality set %d now swaps to static meshes at %d cm, up to %d simpler characters (%d crowds)", r.slot, r.distance, r.count, result.written);
+		else
+			logf("crowd: quality set %d has the game's own values again (%d crowds)", r.slot, result.written);
+		const crowd_lod_params &p = result.cinematic;
+		logf("crowd: cinematic characters: %s. The game's own: in view %.0f %.0f %.0f %.0f cm, out of view %.0f %.0f %.0f %.0f cm, most at once %d %d %d %d",
+			result.cinematic_state.c_str(), p.visible[0], p.visible[1], p.visible[2], p.visible[3], p.base[0], p.base[1], p.base[2], p.base[3],
+			p.max_count[0], p.max_count[1], p.max_count[2], p.max_count[3]);
 	}
 }
