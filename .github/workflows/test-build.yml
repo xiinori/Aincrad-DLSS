@@ -1,0 +1,48 @@
+name: Windows test build
+on:
+  push:
+    branches: [codex/0.22.4-test1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Locate DXC
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dxc) { throw "Missing Windows SDK DXC" }
+          "DXC=$($dxc.FullName)" >> $env:GITHUB_ENV
+      - name: Compile and test motion vectors on WARP
+        shell: cmd
+        run: call test\build_raw_motion_test.bat warp
+      - name: Fetch pinned dependencies
+        if: "!cancelled()"
+        shell: powershell
+        run: .\get_dependencies.ps1
+      - name: Build x64 add-on
+        if: "!cancelled()"
+        shell: cmd
+        run: call build.bat
+      - name: Stage update for an existing install
+        if: "!cancelled() && hashFiles('build/AincradDLSS.addon64') != ''"
+        shell: pwsh
+        run: |
+          $bin = "update/EchoesofAincrad/Binaries/Win64"
+          New-Item -ItemType Directory -Force "$bin/ue4ss/Mods", "$bin/AincradDLSS_docs"
+          Copy-Item build/AincradDLSS.addon64 $bin
+          Copy-Item ue4ss/AincradDLSS "$bin/ue4ss/Mods" -Recurse
+          Copy-Item release/*.txt, THIRD_PARTY_NOTICES.txt, LICENSE "$bin/AincradDLSS_docs"
+          Get-FileHash "$bin/AincradDLSS.addon64"
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled() && hashFiles('update/**/*.addon64') != ''"
+        with:
+          name: AincradDLSS-0.22.4-test1-update
+          path: update/
+          retention-days: 7
+          if-no-files-found: error
