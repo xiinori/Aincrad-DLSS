@@ -31,8 +31,8 @@
 #include <reshade.hpp>
 
 // The number is also in ue4ss/AincradDLSS/Scripts/main.lua (SCRIPT_VERSION); release/make_release.sh checks that they match.
-#define ADLSS_VERSION_NUMBER "0.22.3"
-#define ADLSS_VERSION ADLSS_VERSION_NUMBER   // a test build adds a suffix: ADLSS_VERSION_NUMBER " test 1"
+#define ADLSS_VERSION_NUMBER "0.22.4"
+#define ADLSS_VERSION ADLSS_VERSION_NUMBER " test 1"   // a test build adds a suffix: ADLSS_VERSION_NUMBER " test 1"
 
 namespace adlss
 {

@@ -7,7 +7,7 @@ A ReShade add-on that replaces Unreal Engine 5.3's TSR upscaler in *Echoes of Ai
 | Path | What it is |
 |---|---|
 | `src/` | The add-on (C++17, D3D12, ReShade add-on API 20 = ReShade 6.8) |
-| `shaders/` | The two compute shaders we run (`prep.hlsl`, `finalize.hlsl`). Compiled copies are embedded as `src/shader_*.h` |
+| `shaders/` | Input preparation, output finalisation and raw velocity copying. The prep header is generated in `build/generated`; the other two are embedded as `src/shader_*.h`. |
 | `ue4ss/AincradDLSS/` | UE4SS Lua mod: applies `render_scale` as `r.ScreenPercentage` (the game's Engine.ini is read-only), and puts the game's own values back when the mod is off or a setting is left to the game (`render_scale=game`, the default) |
 | `AincradDLSS.ini` | Settings, edited live while the game runs |
 | `third_party/` | Headers: ReShade add-on API (BSD-3/MIT), Dear ImGui, NVIDIA Streamline and AMD FSR API (MIT). `get_dependencies.ps1` adds NVIDIA's DLSS SDK and the NVIDIA and AMD DLLs, which aren't in this repository |
@@ -18,7 +18,7 @@ A ReShade add-on that replaces Unreal Engine 5.3's TSR upscaler in *Echoes of Ai
 ## Build and install
 
 1. Run `powershell -ExecutionPolicy Bypass -File get_dependencies.ps1` once (about 370 MB). By running it you accept NVIDIA's and AMD's licences for those files.
-2. Run `build.bat` (needs Visual Studio with the "Desktop development with C++" workload). Output: `build\AincradDLSS.addon64`.
+2. Run `build.bat` (needs Visual Studio with the "Desktop development with C++" workload and a Windows SDK containing `dxc.exe`). The build compiles `shaders/prep.hlsl` automatically; if the compiler is not found, set `DXC` to its full path. Output: `build\AincradDLSS.addon64`.
 3. Make sure no other TSR replacement, such as AMDLSS, is in `Binaries\Win64`.
 4. Run `install.bat "path\to\Echoes of Aincrad"` (without a path it uses Steam's default folder). It copies:
    - `AincradDLSS.addon64` and `AincradDLSS.ini` into `EchoesofAincrad\Binaries\Win64`
@@ -39,9 +39,9 @@ In game, keep the anti-aliasing setting on TSR and Anti-Aliasing Level at 1, 2 o
 5. **Prep pass** (`prep.hlsl`) at render resolution: composite separate translucency over scene colour (`rgb * a + trans.rgb`, as TSR does), decode TSR's dilated velocity (`e = 4.008016*enc - 2.003992`, `v = e*|e|/2`), copy depth to R32F. With `raw_motion=1` it also writes undilated motion for the upscaler: the game's own velocity texture where the game wrote it, and depth reprojected with UE's `ClipToPrevClip` everywhere else. That texture is copied (`copy_velocity.hlsl`) just before TSR's DilateVelocity pass, because its memory may be reused before UpdateHistory. The pass is recognised by what it binds: a 16-bit unorm render target of TSR's input size as input and a two-channel 16-bit texture of the same size as output. If it isn't found, the dilated motion is used and the log lists the candidates. Frame generation always gets the dilated motion.
 6. **DLSS** (NGX, flags HDR | MVLowRes | DepthInverted | AutoExposure), motion vector scale `-ScreenVelocityToInputPixelVelocity`.
 7. **Finalize pass** (`finalize.hlsl`) writes the DLSS image into TSR's output and its half-size mip (bloom and eye adaptation read it).
-8. **Skip TSR's dispatch and restore** every bit of compute state (heaps, root signature, PSO, root arguments) so the engine's state cache stays correct.
+8. **Replace TSR on success and restore** every bit of compute state (heaps, root signature, PSO, root arguments) so the engine's state cache stays correct.
 
-Single-pass TSR (history at 100%) is replaced at UpdateHistory. Two-pass TSR (history above 100%, this game's default 200%) has UpdateHistory skipped and the resolve replaced. If the resolve is ever not found, two-pass replacement switches itself off and TSR runs.
+Single-pass TSR (history at 100%) is replaced at UpdateHistory. Two-pass TSR (history above 100%, this game's default 200%) keeps the game's UpdateHistory pass and replaces only its resolve. This makes native TSR a valid fallback if the resolve is missed or upscaling fails, but costs more than the old two-pass shortcut. Keep `tsr_history_100=1` (the mod's default) for performance. Three missed or invalid resolves disable two-pass replacement until the mod is toggled off and on.
 
 ## Settings
 
@@ -52,7 +52,7 @@ See `AincradDLSS.ini`. It is re-read when saved, so you can alt-tab, edit and se
 
 ## DLSS or FSR
 
-`upscaler=auto` (default) uses DLSS where NGX says it's available and FSR everywhere else. `src/fsr.cpp` loads AMD's signed loader from `Win64\fsr\` and lets AMD's API pick the version: FSR 4.1 on Radeon RX 6000/7000/9000 (or a newer one from the driver), FSR 3.1 on every other card. `fsr3` pins FSR 3.1. If the chosen upscaler can't start, the other one is used and the menu says why.
+`upscaler=auto` (default) uses DLSS where NGX says it's available and FSR everywhere else. `src/fsr.cpp` loads AMD's signed loader from `Win64\fsr\` and lets AMD's API pick the version: FSR 4.1 on Radeon RX 6000/7000/9000 (or a newer one from the driver), FSR 3.1 on every other card. `fsr3` pins FSR 3.1. If the chosen upscaler can't start, the other one is used and the menu says why. Three consecutive DLSS create/evaluate failures also trigger FSR fallback, or native TSR if FSR is unavailable. Changing the upscaler, render scale, preset or auto exposure (or toggling the mod off and on) allows another runtime attempt. The upscaler resets temporal history after a failed evaluation or gap.
 
 Differences from the DLSS path: FSR has no input offsets, so the prep pass writes viewport-sized textures starting at (0,0); it needs the near plane and field of view (read from UE's View uniform buffer) and the frame time; and FSR 3 gets a reactive mask made from the separate translucency (`fsr_reactive`). NVIDIA's libraries (NGX, Streamline) aren't started on non-NVIDIA cards. FSR frame generation is described below.
 
@@ -64,7 +64,7 @@ Unreal multiplies its scene colour by a pre-exposure that follows eye adaptation
 
 ## GPU time
 
-`src/gpu_timer.hpp` puts timestamps around our passes. The menu shows the upscaler's own cost and the cost of the mod's two passes around it, and the log has a `GPU time:` line now and then.
+`src/gpu_timer.hpp` puts timestamps around our passes. The menu shows the upscaler's own cost and the cost of the mod's two passes around it, and the log has a `GPU time:` line now and then. Raw-motion agreement is sampled on one in sixteen frames during normal play; `debug_log=1` collects every frame. Sampling does not change the motion vectors given to the upscaler.
 
 ## Sharpness and mip bias
 
@@ -129,6 +129,10 @@ Everything is logged to `Win64\AincradDLSS.log`. It starts with a `setup:` block
 - Shimmering that follows the jitter pattern: try `jitter_sign_x=-1` or `jitter_sign_y=-1`.
 - Smearing or ghosting on movement: try `mv_encoding=linear` (unlikely to be needed).
 - Doesn't work, or looks broken: set `enabled=0` and send the log.
+
+## Regression tests
+
+From the repository root, `sh test/run_portable_tests.sh` runs the C++17 dynamic multiplier, crowd memory and reliability checks, plus the frame cap Lua test if Lua (or TeX Lua) is installed. No game, SDK or GPU is required for these checks. On Windows, `test\build_raw_motion_test.bat warp` compiles the updated prep shader and checks its motion output both with and without diagnostics on D3D12 WARP. The existing hardware-dependent tests remain useful; see the handover for the current test build's validation steps.
 
 ## Licence
 

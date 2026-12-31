@@ -2,7 +2,7 @@
 #include "framegen.hpp"
 #include "status.hpp"
 #include "diag.hpp"
-#include "shader_prep.h"
+#include <shader_prep.h>   // generated from shaders/prep.hlsl by build_prep_shader.bat
 #include "shader_finalize.h"
 #include "shader_copy_velocity.h"
 
@@ -52,8 +52,24 @@ namespace adlss
 	template <typename T> static void safe_release(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 	// ==========================================================================================
+	void dlss_engine::retry_backends()
+	{
+		_ngx_runtime_failures.clear();
+		_ngx_runtime_problem.clear();
+		_fsr.retry();
+		invalidate_history();
+	}
+
 	bool dlss_engine::ensure_ready(device *dev, const config &cfg)
 	{
+		if (!_request_known || cfg.upscaler != _last_request.upscaler || cfg.render_scale != _last_request.render_scale ||
+			cfg.render_preset != _last_request.render_preset || cfg.auto_exposure != _last_request.auto_exposure)
+		{
+			if (_request_known)
+				retry_backends();
+			_last_request = cfg;
+			_request_known = true;
+		}
 		if (_ready)
 		{
 			const backend b = choose_backend(cfg);
@@ -71,8 +87,8 @@ namespace adlss
 				_reset_next = true;
 				logf("upscaler: %s%s%s", b == backend::dlss ? "DLSS" : b == backend::fsr ? "FSR" : "none", _note.empty() ? "" : ", ", _note.c_str());
 			}
-			if (b == backend::none)
-				_failed = true;   // both were tried
+			// Keep the engine available for a deliberate retry; only setup failures
+			// (missing device, our shaders/heap) are fatal for this session.
 			return b != backend::none;
 		}
 		if (_failed)
@@ -252,24 +268,28 @@ namespace adlss
 	backend dlss_engine::choose_backend(const config &cfg)
 	{
 		_note.clear();
+		const auto dlss_available = [&] { return !_ngx_runtime_failures.blocked() && start_ngx(); };
+		const auto dlss_problem = [&]() -> const std::string & {
+			return _ngx_runtime_failures.blocked() ? _ngx_runtime_problem : _ngx_problem;
+		};
 		if (cfg.upscaler == upscaler_choice::automatic || cfg.upscaler == upscaler_choice::dlss)
 		{
-			if (start_ngx())
+			if (dlss_available())
 				return backend::dlss;
 			// On Automatic, FSR is the normal choice for cards without DLSS: only mention what can be fixed
-			if (cfg.upscaler == upscaler_choice::dlss || _ngx_can_fix)
-				_note = _ngx_problem;
+			if (cfg.upscaler == upscaler_choice::dlss || _ngx_can_fix || _ngx_runtime_failures.blocked())
+				_note = dlss_problem();
 			if (_fsr.ensure_loaded(_d3d, module_dir()) && !_fsr.gave_up())
 				return backend::fsr;
-			_note = _ngx_problem + ". FSR: " + _fsr.problem();
+			_note = dlss_problem() + ". FSR: " + _fsr.problem();
 			return backend::none;
 		}
 		if (_fsr.ensure_loaded(_d3d, module_dir()) && !_fsr.gave_up())
 			return backend::fsr;
 		_note = "FSR: " + _fsr.problem();
-		if (start_ngx())
+		if (dlss_available())
 			return backend::dlss;
-		_note += ". " + _ngx_problem;
+		_note += ". " + dlss_problem();
 		return backend::none;
 	}
 
@@ -579,21 +599,25 @@ namespace adlss
 		return true;
 	}
 
-	// Copies the running counts out, and every 300 frames compares them with the previous ones
-	void dlss_engine::read_counts(ID3D12GraphicsCommandList *cl)
+	// Copies sampled counts out, and periodically compares them with the previous ones
+	void dlss_engine::read_counts(ID3D12GraphicsCommandList *cl, bool verbose)
 	{
 		D3D12_RESOURCE_BARRIER b = {};
 		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		b.Transition = { _counts, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
 		cl->ResourceBarrier(1, &b);
 		_count_slot = (_count_slot + 1) % k_count_slots;
-		uint32_t now[4];
-		memcpy(now, _counts_data + _count_slot * 4, sizeof(now));   // written k_count_slots frames ago
+		uint32_t now[4] = {};
+		const bool have_old_sample = _count_frames >= k_count_slots;
+		if (have_old_sample)
+			memcpy(now, _counts_data + _count_slot * 4, sizeof(now));   // written k_count_slots samples ago
 		cl->CopyBufferRegion(_counts_readback, UINT64(_count_slot) * 16, _counts, 0, 16);
 		std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
 		cl->ResourceBarrier(1, &b);
 
-		if (++_count_frames % 300 != 0)
+		// One report every 20 sampled frames: ~320 game frames in normal play.
+		// Don't read uninitialised slots during the first rotation.
+		if (++_count_frames % (verbose ? 300u : 20u) != 0 || !have_old_sample)
 			return;
 		uint32_t d[4];
 		for (int i = 0; i < 4; ++i)
@@ -641,6 +665,8 @@ namespace adlss
 	bool dlss_engine::prepare(command_list *cmd, const tsr_inputs &in, const config &cfg)
 	{
 		_prepared = false;
+		if (_frame - _last_success_frame > 1)
+			invalidate_history();   // loading, menus, or any other gap in evaluation
 		if (!_ready || in.color.handle == 0 || in.velocity.handle == 0 || in.view_size.x == 0 || in.view_size.y == 0)
 			return false;
 
@@ -657,22 +683,21 @@ namespace adlss
 		const uint2 size = at_origin ? in.view_size : in.extent;
 		const uint2 shift = at_origin ? in.view_min : uint2{};
 		_has_reactive = fsr && cfg.fsr_reactive && cfg.composite_translucency && in.has_translucency && in.translucency.handle != 0;
+		// A capture from this frame or the one before counts: recording may be ahead of present.
+		_has_raw = cfg.raw_motion && in.has_clip_to_prev && in.depth.handle != 0 && _raw_velocity.res != nullptr &&
+			_raw_velocity.size == in.extent && _raw_frame != 0 && _frame + 1 - _raw_frame <= 1;
+		const bool sample_counts = _raw_sampling.sample(_has_raw, cfg.debug_log);
 		if (!ensure_texture(_color, size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS color") ||
 			!ensure_texture(_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS motion") ||
 			!ensure_texture(_depth, size, DXGI_FORMAT_R32_FLOAT, L"AincradDLSS depth") ||
-			!ensure_texture(_raw_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS raw motion") ||
+			(_has_raw && !ensure_texture(_raw_motion, size, DXGI_FORMAT_R16G16_FLOAT, L"AincradDLSS raw motion")) ||
 			(_has_reactive && !ensure_texture(_reactive, size, DXGI_FORMAT_R8_UNORM, L"AincradDLSS reactive mask")))
 			return false;
 
 		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
 
-		// A capture from this frame or the one before counts: the game may record this pass before the capture,
-		// and present in between. On the GPU the capture always runs first.
-		_has_raw = cfg.raw_motion && in.has_clip_to_prev && in.depth.handle != 0 && _raw_velocity.res != nullptr &&
-			_raw_velocity.size == in.extent && _raw_frame != 0 && _frame + 1 - _raw_frame <= 1;
-
 		_timer.begin(cl);
-		transition(cl, { &_color, &_motion, &_depth, &_raw_motion, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		transition(cl, { &_color, &_motion, &_depth, _has_raw ? &_raw_motion : &_color, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
 		const uint32_t base = alloc_descriptors(10);
 		write_srv(base + 0, in.color, in.color_vd, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -696,7 +721,10 @@ namespace adlss
 			write_uav(base + 8, _reactive);
 		else
 			write_null_uav(base + 8, DXGI_FORMAT_R8_UNORM);
-		write_uav(base + 9, _raw_motion);
+		if (_has_raw)
+			write_uav(base + 9, _raw_motion);
+		else
+			write_null_uav(base + 9, DXGI_FORMAT_R16G16_FLOAT);
 
 		struct { uint32_t view_min[2], view_size[2]; int32_t trans_off[2]; uint32_t flags, pad0, trans_max[2], out_shift[2]; float clip_to_prev[16]; } c = {};
 		memcpy(c.clip_to_prev, in.clip_to_prev, sizeof(c.clip_to_prev));
@@ -709,7 +737,8 @@ namespace adlss
 			| (cfg.mv_gamma ? 2u : 0u)
 			| (in.depth.handle != 0 ? 4u : 0u)
 			| (_has_reactive ? 8u : 0u)
-			| (_has_raw ? 16u : 0u);
+			| (_has_raw ? 16u : 0u)
+			| (sample_counts ? 32u : 0u);
 		static_assert(sizeof(c) == 28 * 4, "prep constants");
 
 		cl->SetDescriptorHeaps(1, &_heap);
@@ -720,9 +749,9 @@ namespace adlss
 		cl->SetComputeRootUnorderedAccessView(2, _counts->GetGPUVirtualAddress());
 		cl->Dispatch((in.view_size.x + 7) / 8, (in.view_size.y + 7) / 8, 1);
 
-		if (_has_raw)
-			read_counts(cl);
-		transition(cl, { &_color, &_motion, &_depth, &_raw_motion, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		if (sample_counts)
+			read_counts(cl, cfg.debug_log);
+		transition(cl, { &_color, &_motion, &_depth, _has_raw ? &_raw_motion : &_color, _has_reactive ? &_reactive : &_color }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		_timer.mark(cl, gpu_timer::prep_end);
 
 		_last = in;
@@ -877,11 +906,24 @@ namespace adlss
 		ID3D12GraphicsCommandList *const cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd->get_native());
 
 		if (!ensure_texture(_output, out.out_size, DXGI_FORMAT_R16G16B16A16_FLOAT, L"AincradDLSS output"))
+		{
+			status_update([](status &s) { s.problem = "Could not allocate the upscaler output texture"; });
 			return false;
+		}
 		transition(cl, { &_output }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		_timer.mark(cl, gpu_timer::upscale_begin);
 		if (!(_backend == backend::fsr ? evaluate_fsr(cl, out, cfg) : evaluate_dlss(cl, out, cfg)))
+		{
+			invalidate_history();
+			if (_backend == backend::dlss && _ngx_runtime_failures.fail())
+			{
+				_ngx_runtime_problem = "DLSS failed on three consecutive frames; trying FSR (change the upscaler settings to retry DLSS)";
+				logf("%s", _ngx_runtime_problem.c_str());
+			}
 			return false;
+		}
+		if (_backend == backend::dlss)
+			_ngx_runtime_failures.clear();
 		_reset_next = false;
 
 		// ---- copy into the game's outputs -----------------------------------------------------
@@ -891,7 +933,10 @@ namespace adlss
 		const uint32_t base = alloc_descriptors(3);
 		write_srv(base + 0, _output);
 		if (!write_uav(base + 1, out.out0, out.out0_vd))
+		{
+			status_update([](status &s) { s.problem = "Could not write TSR's output texture"; });
 			return false;
+		}
 		const bool half = out.write_half && cfg.fill_half_res && out.out1.handle != 0 && write_uav(base + 2, out.out1, out.out1_vd);
 		if (!half)
 			write_null_uav(base + 2, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -912,6 +957,7 @@ namespace adlss
 
 		transition(cl, { &_output }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		_timer.end(cl);
+		_last_success_frame = _frame;
 
 		const uint64_t evals = _evaluations;
 		const bool raw = _has_raw;
