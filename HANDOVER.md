@@ -1,3 +1,11 @@
+# 0.22.4 test 2 (Lua update for test 1)
+
+The maintainer reported no stuttering with test 1. Dynamic FG resumed on 11 focus returns. DLSS, FSR 3.1.6, TSR and cap restoration worked in the supplied logs. The 3x to 2x switch at 13:17:10 coincided with a detected external 144 limit. Leave FG unchanged. The two longer settings checks (45 and 37 ms) coincided with crowd configuration changes. Their cause is unconfirmed.
+
+Only replace ue4ss/Mods/AincradDLSS/Scripts/main.lua under Win64. Keep the test 1 binary and INI. UE4SS.log identifies test 2, the native log still says test 1. Normal limb updates stop between characters after roughly 3 ms or 48 changed meshes. Resume from a numeric index on a fresh actor list. Reordering can delay a character until the next sweep. No mesh references survive the pass. Skip empty undo scans. Time crowd object searches and limb restoration separately. Initial validation, fallback and nonempty undo are still synchronous.
+
+Portable tests include a simulated limb timer. No in-game results yet for test 2. Compare the same busy town route for two minutes with limb_motion on and crowd distance at 120 m, then disable both and try a map change. Check distant movement, deferred work counts, worst pass time, search and restore timings in UE4SS.log. Revert to the previous script if movement updates lag. No native rebuild required.
+
 # Handover — 0.22.4 test 1
 
 ## Starting point

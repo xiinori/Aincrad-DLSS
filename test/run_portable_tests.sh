@@ -10,8 +10,10 @@ for t in steady crowd_memory reliability; do
 done
 if command -v lua >/dev/null 2>&1; then
   lua test/frame_cap_test.lua
+  lua test/limb_test.lua
 elif command -v texlua >/dev/null 2>&1; then
   texlua test/frame_cap_test.lua
+  texlua test/limb_test.lua
 else
-  echo "Lua unavailable: skipped frame_cap_test.lua"
+  echo "Lua unavailable: skipped Lua tests"
 fi

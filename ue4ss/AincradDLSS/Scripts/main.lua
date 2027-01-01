@@ -327,6 +327,7 @@ end
 
 -- metres = 0 asks for the game's own values back
 local function crowd_ask(metres)
+    local started = os.clock()
     local trait = nil
     for _, t in ipairs(FindAllOf("RODME_NPCVisualizationTrait") or {}) do
         if t and t:IsValid() then trait = trait or t:GetAddress() end
@@ -335,6 +336,8 @@ local function crowd_ask(metres)
     for _, m in ipairs(FindAllOf("MassEntitySubsystem") or {}) do
         if m and m:IsValid() then table.insert(lines, string.format("subsystem=%x\n", m:GetAddress())) end
     end
+    local elapsed = (os.clock() - started) * 1000
+    if elapsed > 5 then log(string.format("crowd: object search for %d m took %.1f ms", metres, elapsed)) end
     if not trait or #lines == 0 then return false end   -- no crowd here (main menu, or still loading)
     table.insert(lines, string.format("trait=%x\n", trait))
     local struct = crowd_address("the shared settings type", "/Script/RODMassEntity.RODME_VisualizationLODSharedFragment")
@@ -439,7 +442,7 @@ end
 -- all be reached from its main mesh, as what is attached to it.
 local limb = { want = false, on = false, checked = false, phase = 0, wait = 0, idle = 0, nobody = 0, tries = 0, slow = false, changed = {},
     total = 0, again = 0, faces = 0, passes = 0, sum = 0, worst = 0, logs = 0 }
-local LIMB_BATCH = 48      -- meshes per pass, 4 passes a second
+local LIMB_BATCH = 48      -- target meshes per pass, rounded up to a whole character
 local LIMB_LOG_EVERY = 240 -- passes
 
 local function limb_meshes()
@@ -534,17 +537,27 @@ local function limb_slow_pass()
         log(string.format("limb_motion: slow pass, turned on for %d (so far %d, %d of them again; %.0f ms)", n, limb.total, limb.again, (os.clock() - t0) * 1000))
     end
 end
-
-local function limb_fast_pass()
-    local pawn = player_pawn()
+-- Finish the current character before yielding. Keep only numeric positions between
+-- callbacks because Unreal may destroy any of the objects meanwhile.
+local LIMB_SECONDS = 0.003
+local function limb_fast_pass(pawn)
     if not pawn then return end
     local t0 = os.clock()
-    limb.phase = (limb.phase + 1) % 4
-    limb.idle, limb.nobody = limb.idle + 1, limb.nobody + 1
+    if not limb.resume then
+        limb.phase = (limb.phase + 1) % 4
+        limb.idle, limb.nobody = limb.idle + 1, limb.nobody + 1
+    end
     local left, known, check = LIMB_BATCH, {}, false
-    local all = limb.nobody > 4   -- nobody found last time: go through the whole list
-    for i = all and 1 or 1 + limb.phase, #characters(pawn), all and 1 or 4 do
-        if left <= 0 then break end
+    local stride = limb.stride or (limb.nobody > 4 and 1 or 4)
+    local first = limb.resume or (stride == 1 and 1 or 1 + limb.phase)
+    limb.resume, limb.stride = nil, nil
+    local count = #characters(pawn)
+    for i = first, count, stride do
+        if left <= 0 or (i > first and os.clock() - t0 >= LIMB_SECONDS) then
+            limb.resume, limb.stride = i, stride
+            limb.yields = (limb.yields or 0) + 1
+            break
+        end
         pcall(function()
             local a = townsperson(i, known)
             if not a then return end
@@ -553,7 +566,7 @@ local function limb_fast_pass()
             local before = left
             local parts = limb_parts(a)
             for _, c in ipairs(parts) do
-                if left > 0 and c.bPerBoneMotionBlur == false then
+                if c.bPerBoneMotionBlur == false then
                     limb_fix(c)
                     left = left - 1
                     limb.idle = 0
@@ -578,11 +591,12 @@ local function limb_fast_pass()
     if limb.passes >= LIMB_LOG_EVERY then
         if limb.logs < 10 then
             limb.logs = limb.logs + 1
-            log(string.format("limb_motion: %d characters in the list%s, turned on for %d meshes so far (%d of them again), %d face parts refreshed; a pass took %.1f ms on average, %.1f at most",
-                listed, limb.nobody >= 4 and " but no townspeople" or "", limb.total, limb.again, limb.faces, limb.sum / limb.passes, limb.worst))
+            log(string.format("limb_motion: %d characters in the list%s, turned on for %d meshes so far (%d of them again), %d face parts refreshed; a pass took %.1f ms on average, %.1f at most, %d passes deferred work",
+                listed, limb.nobody >= 4 and " but no townspeople" or "", limb.total, limb.again, limb.faces, limb.sum / limb.passes, limb.worst, limb.yields or 0))
         end
-        limb.passes, limb.sum, limb.worst = 0, 0, 0
+        limb.passes, limb.sum, limb.worst, limb.yields = 0, 0, 0, 0
     end
+    if limb.resume then return end
     if check then
         if limb_check() then
             limb.checked = true
@@ -603,12 +617,14 @@ end
 
 -- For a new map, or once it's off
 local function limb_forget()
+    limb.resume, limb.stride, limb.yields = nil, nil, 0
     limb.changed, limb.slow, limb.wait, limb.idle, limb.nobody, limb.tries = {}, false, 0, 0, 0, 0
     limb.total, limb.again, limb.faces, limb.passes, limb.sum, limb.worst, limb.logs = 0, 0, 0, 0, 0, 0, 0
 end
 
 local function limb_undo()
-    local n = 0
+    if not next(limb.changed) then limb_forget() return end
+    local started, n = os.clock(), 0
     for _, c in ipairs(limb_meshes()) do
         if c and c:IsValid() and limb.changed[c:GetAddress()] then
             pcall(function()
@@ -618,7 +634,7 @@ local function limb_undo()
             end)
         end
     end
-    log(string.format("limb_motion off: restored %d meshes", n))
+    log(string.format("limb_motion off: restored %d meshes (%.1f ms)", n, (os.clock() - started) * 1000))
     limb_forget()
 end
 
@@ -631,9 +647,9 @@ local function limb_tick()
     end
     limb.on = true
     local pawn = player_pawn()
-    pawn = pawn and pawn:GetAddress()
-    if pawn and pawn ~= limb.pawn then   -- a new map
-        limb.pawn = pawn
+    local addr = pawn and pawn:GetAddress()
+    if addr and addr ~= limb.pawn then   -- a new map
+        limb.pawn = addr
         limb_forget()
     end
     if limb.wait > 0 then
@@ -644,7 +660,7 @@ local function limb_tick()
         limb.wait = 20
         limb_slow_pass()
     else
-        limb_fast_pass()
+        limb_fast_pass(pawn)
     end
 end
 
@@ -935,4 +951,4 @@ every(2000, function()
     end
 end)
 
-log("loaded")
+log("loaded 0.22.4 test 2 (Lua)")
