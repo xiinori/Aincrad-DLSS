@@ -61,7 +61,7 @@ namespace adlss
 		void draw_status()
 		{
 			const status s = status_get();
-			const bool active = s.evaluations > 0 && s.frame - s.last_dlss_frame <= 5;
+			const bool active = s.evaluations > 0 && s.problem.empty() && s.frame - s.last_dlss_frame <= 5;
 			const ImVec4 green(0.35f, 0.85f, 0.35f, 1.0f), amber(1.0f, 0.75f, 0.2f, 1.0f), red(1.0f, 0.35f, 0.35f, 1.0f);
 
 			if (active)

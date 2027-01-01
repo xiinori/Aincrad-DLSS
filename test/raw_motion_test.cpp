@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/shader_prep.h"
+#include <shader_prep.h>
 #include "../src/shader_copy_velocity.h"
 
 static const uint32_t TW = 200, TH = 112, VX = 8, VY = 4, W = 180, H = 100;   // textures, and the view inside them
@@ -77,11 +77,16 @@ struct px2 { uint16_t v[2]; };
 
 int main(int argc, char **argv)
 {
+	bool collect = true, use_warp = false;
+	for (int i = 1; i < argc; ++i) {
+		if (strcmp(argv[i], "nocounts") == 0) collect = false;
+		if (strcmp(argv[i], "warp") == 0) use_warp = true;
+	}
 	ID3D12Debug *debug = nullptr;
 	if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
 	IDXGIFactory4 *factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "factory");
 	IDXGIAdapter *warp = nullptr;
-	if (argc > 1 && strcmp(argv[1], "warp") == 0) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "warp");
+	if (use_warp) check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "warp");
 	check(D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "device");
 	ID3D12InfoQueue *info = nullptr; dev->QueryInterface(IID_PPV_ARGS(&info));
 	D3D12_COMMAND_QUEUE_DESC qd = {};
@@ -122,7 +127,7 @@ int main(int argc, char **argv)
 	const DXGI_FORMAT of[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16_FLOAT };
 	ID3D12Resource *out[5]; for (int i = 0; i < 5; ++i) out[i] = make(D3D12_HEAP_TYPE_DEFAULT, TW, TH, of[i], UAV, true);
 	ID3D12Resource *t_copy = make(D3D12_HEAP_TYPE_DEFAULT, TW, TH, DXGI_FORMAT_R16G16_UNORM, UAV, true);
-	ID3D12Resource *counts = make(D3D12_HEAP_TYPE_DEFAULT, 256, 1, DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_STATE_COMMON, true);
+	ID3D12Resource *counts = make(D3D12_HEAP_TYPE_DEFAULT, 256, 1, DXGI_FORMAT_UNKNOWN, UAV, true);
 
 	ID3D12DescriptorHeap *heap; D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 	check(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)), "heap");
@@ -148,7 +153,7 @@ int main(int argc, char **argv)
 	barrier(t_copy, UAV, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 	struct { uint32_t view_min[2], view_size[2]; int32_t trans_off[2]; uint32_t flags, pad0, trans_max[2], out_shift[2]; float clip_to_prev[16]; } c = {};
-	c.view_min[0] = VX; c.view_min[1] = VY; c.view_size[0] = W; c.view_size[1] = H; c.flags = 2 | 4 | 16;
+	c.view_min[0] = VX; c.view_min[1] = VY; c.view_size[0] = W; c.view_size[1] = H; c.flags = 2 | 4 | 16 | (collect ? 32 : 0);
 	for (int i = 0; i < 16; ++i) c.clip_to_prev[i] = float(c2p[i / 4][i % 4]);
 	pipeline(g_shader_prep, sizeof(g_shader_prep));
 	cl->SetComputeRoot32BitConstants(0, 28, &c, 0); cl->SetComputeRootDescriptorTable(1, gpu(2)); cl->SetComputeRootUnorderedAccessView(2, counts->GetGPUVirtualAddress());
@@ -172,8 +177,13 @@ int main(int argc, char **argv)
 	}
 	const uint32_t *k = reinterpret_cast<const uint32_t *>(p + uint64_t(pitch) * TH);
 	printf("largest motion error: %.4f pixels\n", worst);
+	if (!collect) want_total = want_written = want_moving = 0;
 	printf("counts: pixels %u (expected %u), game-written %u (%u), moving %u (%u), agreeing %u (%u)\n", k[0], want_total, k[1], want_written, k[2], want_moving, k[3], want_moving);
-	ok &= worst < 0.02 && k[0] == want_total && k[1] == want_written && k[2] == want_moving && k[3] == want_moving && want_moving > 100 && want_written > 10;
+	ok &= worst < 0.02;
+	if (collect)
+		ok &= k[0] == want_total && k[1] == want_written && k[2] == want_moving && k[3] == want_moving && want_moving > 100 && want_written > 10;
+	else
+		ok &= k[0] == 0 && k[1] == 0 && k[2] == 0 && k[3] == 0;
 	if (info)
 	{
 		const UINT64 count = info->GetNumStoredMessages();

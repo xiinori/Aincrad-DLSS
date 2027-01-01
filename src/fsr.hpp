@@ -38,6 +38,8 @@ namespace adlss
 		void release_context();
 		// It kept failing on this machine and is no longer tried
 		bool gave_up() const { return _gave_up; }
+		// A deliberate change to the upscaler settings is a new attempt.
+		void retry() { _failures = 0; _gave_up = _newest_failed = false; }
 		void on_present();
 		void shutdown();
 

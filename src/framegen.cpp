@@ -24,6 +24,7 @@
 #include "diag.hpp"
 #include "fsr_framegen.hpp"
 #include "steady.hpp"
+#include "reliability.hpp"
 #include "swap_proxy.hpp"
 #include "config.hpp"
 #include <dxgi1_6.h>
@@ -122,6 +123,9 @@ namespace adlss
 		uint32_t g_tagged_run = 0;          // presents in a row with inputs
 		std::atomic<uint64_t> g_presents{ 0 }, g_tagged{ 0 }, g_hudless_tagged{ 0 };
 		bool g_hudless_last = false;
+		option_retry<int> g_mode_retry;
+		option_retry<uint32_t> g_limit_retry;
+		std::string g_mode_problem, g_limit_problem;
 		int g_applied = -1;                 // DLSS-G mode last set (-1 none, 0 off, 2 and up = the multiplier, or k_nvidia_dynamic)
 		constexpr int k_nvidia_dynamic = 100;
 		steady_multiplier g_steady;         // our own Dynamic: the multiplier it holds now
@@ -142,13 +146,22 @@ namespace adlss
 		{
 			if (fps == g_engine_fps)
 				return;
-			g_engine_fps = fps;
 			const std::wstring path = config_sibling(L"AincradDLSS.runtime.txt");
-			if (FILE *f = _wfopen(path.c_str(), L"wb"))
+			const std::wstring tmp = path + L".tmp";
+			bool written = false;
+			if (FILE *f = _wfopen(tmp.c_str(), L"wb"))
 			{
-				fprintf(f, "game_max_fps=%.2f\n", fps);
-				fclose(f);
+				const bool ok = fprintf(f, "game_max_fps=%.2f\n", fps) > 0;
+				written = fclose(f) == 0 && ok;
 			}
+			if (!written || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				DeleteFileW(tmp.c_str());
+				if (log_gate("fg_cap_write_failed", 3, 600))
+					logf("frame rate limit: could not write the game's cap; will retry");
+				return;
+			}
+			g_engine_fps = fps;   // only cache the value if the script can actually read it
 			if (fps > 0)
 				logf("frame rate limit: game's own cap t.MaxFPS %.2f (game frames)", fps);
 		}
@@ -179,7 +192,7 @@ namespace adlss
 		int active_setting()
 		{
 			const config c = config_get();
-			return type_mismatch(c) ? 0 : c.frame_gen;
+			return !c.enabled || type_mismatch(c) ? 0 : c.frame_gen;
 		}
 
 		// ---- matrices: row-major, row vector * matrix (UE's convention) ----------------------------
@@ -321,6 +334,12 @@ namespace adlss
 			if (mode != k_nvidia_dynamic)
 				mode = std::min(mode, most_multiplier());
 			if (mode == g_applied)
+			{
+				g_mode_retry.clear();
+				g_mode_problem.clear();
+				return;
+			}
+			if (!g_mode_retry.due(mode, g_presents))
 				return;
 			sl::DLSSGOptions o{};
 			o.mode = mode == 0 ? sl::DLSSGMode::eOff : mode == k_nvidia_dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
@@ -329,8 +348,16 @@ namespace adlss
 			o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
 			const sl::Result r = g_sl.dlssg_set_options(sl::ViewportHandle(0), o);
 			if (r != sl::Result::eOk)
-				logf("frame generation: slDLSSGSetOptions(mode %d) failed: %d", mode, int(r));
-			else if (mode == 0 || mode == k_nvidia_dynamic)
+			{
+				g_mode_problem = "Streamline rejected a frame generation mode (code " + std::to_string(int(r)) + "), retrying";
+				if (log_gate("fg_set_options_failed", 5, 20))
+					logf("frame generation: slDLSSGSetOptions(mode %d) failed: %d", mode, int(r));
+				g_mode_retry.failed(mode, g_presents, mode == 0 ? 1 : 30);
+				return;
+			}
+			g_mode_problem.clear();
+			g_mode_retry.clear();
+			if (mode == 0 || mode == k_nvidia_dynamic)
 				logf("frame generation %s", mode == 0 ? "paused" : "Dynamic (NVIDIA's)");
 			else
 				logf("frame generation %dx%s", mode, steady_dynamic() ? " (Dynamic)" : "");
@@ -406,6 +433,8 @@ namespace adlss
 				g_steady.pause();
 				return;
 			}
+			if (g_mode_retry.pending())
+				return;   // the requested multiplier isn't necessarily the one being presented
 			const int limit = config_get().fps_limit;
 			const double target = limit > 0 ? limit : refresh_cap();
 			const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -438,9 +467,19 @@ namespace adlss
 			// multiplier). The game's own cap counts game frames, so that one is divided by it.
 			const int fg_cfg = active_setting();
 			if (fg_cfg >= 2 && fg_cfg <= 4)
-				multiplier = uint32_t(fg_cfg);   // as configured, so pausing in menus doesn't move the cap
+				multiplier = uint32_t(fixed_multiplier(fg_cfg, most_multiplier()));   // keep the menu cap, but clamp to hardware
 			else if (steady_dynamic())
 				multiplier = uint32_t(std::min(g_steady.multiplier(), most_multiplier()));
+			else if (fg_cfg == 5 && !nvidia_dynamic())
+				multiplier = 2;   // unsupported NVIDIA Dynamic falls back to fixed 2x
+			// If Streamline rejected a setting, cap against the last confirmed mode, not the requested one.
+			if (g_mode_retry.pending())
+			{
+				if (g_applied >= 2 && g_applied != k_nvidia_dynamic)
+					multiplier = uint32_t(g_applied);
+				else
+					screen_fps = 0;
+			}
 			const bool engine = config_get().fps_limit_engine;
 			write_engine_cap(engine && screen_fps > 0 ? screen_fps / float(multiplier) : 0.0f);
 			if (engine)
@@ -458,17 +497,31 @@ namespace adlss
 			}
 			const uint32_t us = screen_fps > 0 ? uint32_t(1e6f / reflex_fps) : 0;
 			if (us == g_limit_us)
+			{
+				g_limit_retry.clear();
+				g_limit_problem.clear();
+				return;
+			}
+			if (!g_limit_retry.due(us, g_presents))
 				return;
 			sl::ReflexOptions o{};
 			o.mode = sl::ReflexMode::eLowLatency;
 			o.frameLimitUs = us;
 			const sl::Result r = g_sl.reflex_set_options(o);
+			if (r != sl::Result::eOk)
+			{
+				g_limit_problem = "Reflex frame limit failed (code " + std::to_string(int(r)) + "), retrying";
+				if (log_gate("fg_reflex_limit_failed", 5, 20))
+					logf("frame generation: Reflex frame limit failed: %d", int(r));
+				g_limit_retry.failed(us, g_presents, 30);
+				return;
+			}
+			g_limit_retry.clear();
+			g_limit_problem.clear();
 			g_limit_us = us;
 			if (!engine)
 				g_limit_fps = us ? screen_fps : 0;
-			if (r != sl::Result::eOk)
-				logf("frame generation: Reflex frame limit failed: %d", int(r));
-			else if (us && engine)
+			if (us && engine)
 				logf("Reflex backstop limit: %.1f FPS on screen (the game's own cap limits first)", reflex_fps);
 			else if (us)
 				logf("frame rate limit: %.1f FPS on screen (refresh %u Hz)", screen_fps, g_refresh_hz);
@@ -1250,6 +1303,8 @@ namespace adlss
 			g_tagged_run = 0;
 			g_last_tagged = UINT32_MAX;
 			g_limit_us = UINT32_MAX;   // Reflex and its limit are set again
+			g_mode_retry.clear(); g_limit_retry.clear();
+			g_mode_problem.clear(); g_limit_problem.clear();
 			g_quiet_presents = 0;
 			if (g_method == method::dlss)
 			{
@@ -1618,14 +1673,18 @@ namespace adlss
 		if (s.fsr)
 		{
 			s.presented_per_frame = s.running ? 2 : 1;
-			if (s.problem.empty() && g_fsr.gave_up())
-				s.problem = g_fsr.problem();
 		}
 		s.dynamic_supported = g_dynamic_supported;
 		s.sl_status = uint32_t(g_state.status);
 		s.frames = g_presents;
 		s.frames_tagged = g_tagged;
 		s.problem = g_problem;
+		if (s.problem.empty() && s.fsr && g_fsr.gave_up())
+			s.problem = g_fsr.problem();
+		if (s.problem.empty() && !g_mode_problem.empty())
+			s.problem = g_mode_problem;
+		if (s.problem.empty() && !g_limit_problem.empty())
+			s.problem = g_limit_problem;
 		s.can_switch = g_proxy != nullptr;
 		if (g_proxy != nullptr && g_switch_failed != -1)
 			s.problem = g_switch_problem;

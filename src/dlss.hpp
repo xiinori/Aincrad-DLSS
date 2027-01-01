@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "fsr.hpp"
 #include "gpu_timer.hpp"
+#include "reliability.hpp"
 
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
@@ -57,6 +58,9 @@ namespace adlss
 		const std::string &note() const { return _note; }
 		bool failed() const { return _failed; }
 		void shutdown();
+		// Not rendering for a while or a failed frame invalidates temporal history.
+		void invalidate_history() { _prepared = false; _reset_next = true; _last_upscale = {}; }
+		void retry_backends();
 
 		// Keeps a copy of the game's own velocity texture. Called while the game has it bound for a compute shader,
 		// maybe on another command list and thread than this frame's prepare(), and even after it.
@@ -109,6 +113,11 @@ namespace adlss
 		bool _failed = false;
 		bool _ngx_tried = false, _ngx_initialized = false, _ngx_ready = false;
 		std::string _ngx_problem;
+		failure_streak _ngx_runtime_failures;
+		std::string _ngx_runtime_problem;
+		config _last_request;
+		bool _request_known = false;
+		uint64_t _last_success_frame = 0;
 		bool _ngx_can_fix = false;   // the player can do something about it (not a card that can't run DLSS)
 		backend _backend = backend::none;
 		std::string _note;
@@ -139,9 +148,10 @@ namespace adlss
 		const uint32_t *_counts_data = nullptr;
 		static constexpr uint32_t k_count_slots = 10;
 		uint32_t _count_slot = 0, _count_frames = 0;
+		raw_diagnostic_sampling _raw_sampling;
 		uint32_t _count_last[4] = {};
 		bool create_counts();
-		void read_counts(ID3D12GraphicsCommandList *cl);
+		void read_counts(ID3D12GraphicsCommandList *cl, bool verbose);
 		texture _motion_ring[k_ring], _depth_ring[k_ring];
 		int _ring = 0;
 

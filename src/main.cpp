@@ -6,9 +6,9 @@
 //  2. Bindings are tracked (tracking.cpp) so the textures behind each shader register and the
 //     constant buffer can be found when a TSR shader is dispatched.
 //  3. At UpdateHistory we read TSR's constants (viewport, jitter, velocity scale, camera cut),
-//     run a small prep pass (composite translucency, decode velocity, copy depth), and skip TSR.
+//     run a small prep pass (composite translucency, decode velocity, copy depth).
 //  4. Single-pass TSR: DLSS runs right there and writes TSR's outputs.
-//     Two-pass TSR (history above 100%, as in this game): DLSS runs at the resolve pass instead.
+//     Two-pass TSR (history above 100%): keep native history, replace the resolve only on success.
 //     DLSS and FSR want the game's own motion vectors, but UpdateHistory only has the ones TSR dilated. So
 //     the game's velocity texture is copied earlier in the frame, when TSR's DilateVelocity pass reads it.
 //  5. All compute state the game had bound is put back, so the engine never notices.
@@ -79,7 +79,7 @@ namespace
 	{
 		bool valid = false;
 		resource history = { 0 };
-		uint64_t frame = 0;
+		config settings;        // hold the same settings across the two passes
 		bool fg_valid = false;   // fg holds this frame's frame generation inputs
 		fg_inputs fg;
 	} g_pending;
@@ -165,6 +165,8 @@ namespace
 
 	void set_problem(const std::string &p)
 	{
+		if (g_engine != nullptr)
+			g_engine->invalidate_history();
 		status_update([&](status &s) { s.problem = p; });
 	}
 
@@ -220,7 +222,7 @@ namespace
 		if (g_engine == nullptr)
 			g_engine = std::make_unique<dlss_engine>();
 		const bool ok = g_engine->ensure_ready(dev, cfg);
-		status_update([&](status &s) { s.dlss_ready = ok; s.dlss_failed = g_engine->failed(); if (!ok) s.problem = g_engine->note().empty() ? "See AincradDLSS.log next to the game's exe." : g_engine->note(); });
+		status_update([&](status &s) { s.dlss_ready = ok; s.dlss_failed = !ok; if (!ok) s.problem = g_engine->note().empty() ? "See AincradDLSS.log next to the game's exe." : g_engine->note(); });
 		return ok;
 	}
 
@@ -434,8 +436,10 @@ namespace
 
 		// Sanity checks: catch a different UE version / cbuffer layout before it renders garbage
 		const float2 cb_extent = get<float2>(cb, cb_update::input_extent);
-		const bool sane = in.view_size.x > 0 && in.view_size.y > 0 && in.view_size.x <= in.extent.x && in.view_size.y <= in.extent.y &&
-			std::abs(cb_extent.x - float(in.extent.x)) < 1.0f && std::abs(in.jitter.x) <= 1.0f && std::abs(in.jitter.y) <= 1.0f;
+		const bool sane = view_max.x > in.view_min.x && view_max.y > in.view_min.y &&
+			view_max.x <= in.extent.x && view_max.y <= in.extent.y &&
+			std::abs(cb_extent.x - float(in.extent.x)) < 1.0f && std::abs(in.jitter.x) <= 1.0f && std::abs(in.jitter.y) <= 1.0f &&
+			std::isfinite(in.velocity_to_pixels.x) && std::isfinite(in.velocity_to_pixels.y);
 		if (!sane)
 		{
 			set_problem("TSR's settings don't look like UE 5.3 TSR");
@@ -473,19 +477,6 @@ namespace
 			return false;
 		}
 
-		// A two-pass frame whose resolve we never saw: our skip of UpdateHistory left the resolve
-		// reading stale history. Stop replacing two-pass TSR rather than show a frozen image.
-		if (g_pending.valid)
-		{
-			if (++g_unconsumed >= 3)
-			{
-				g_two_pass_disabled = true;
-				g_pending.valid = false;
-				logf("two-pass TSR: the resolve pass was not found after UpdateHistory 3 times; giving up on two-pass replacement, TSR runs. Try r.TSR.History.ScreenPercentage=100.");
-				return false;
-			}
-		}
-
 		if (!engine_ready(dev, cfg))
 			return false;
 
@@ -518,6 +509,7 @@ namespace
 		if (!g_engine->prepare(cmd, in, cfg))
 		{
 			restore_state(cmd, st);
+			set_problem("Could not prepare the upscaler inputs");
 			return false;
 		}
 
@@ -527,12 +519,15 @@ namespace
 		{
 			g_pending.valid = true;
 			g_pending.history = out0;
-			g_pending.frame = g_engine->frame();
+			g_pending.settings = cfg;
 			g_pending.fg_valid = have_fg;
 			if (have_fg)
 				g_pending.fg = fg;
 			restore_state(cmd, st);
-			return true;   // skip UpdateHistory, DLSS replaces the resolve
+			// Keep the game's history valid. If resolve discovery or upscaling fails,
+			// the original resolve can still draw this frame. The default single-pass
+			// path below continues to skip UpdateHistory entirely on success.
+			return false;
 		}
 
 		tsr_outputs out;
@@ -540,6 +535,12 @@ namespace
 		out.out1 = out1; out.out1_vd = out1_vd;
 		out.out_min = get<uint2>(cb, cb_update::history_view_min);
 		const uint2 omax = get<uint2>(cb, cb_update::history_view_max);
+		if (omax.x <= out.out_min.x || omax.y <= out.out_min.y || omax.x > out0_size.x || omax.y > out0_size.y)
+		{
+			restore_state(cmd, st);   // prep already ran
+			set_problem("TSR output viewport is outside the output texture");
+			return false;
+		}
 		out.out_size = { omax.x - out.out_min.x, omax.y - out.out_min.y };
 		out.write_half = get<uint32_t>(cb, cb_update::output_mip1) != 0;
 
@@ -552,7 +553,18 @@ namespace
 	}
 
 	// ---- TSR resolve (two-pass) -----------------------------------------------------------------
-	bool on_resolve(command_list *cmd, cmd_state &st, const pipeline_info &pi, const config &cfg)
+	void missed_resolve()
+	{
+		if (++g_unconsumed >= 3 && !g_two_pass_disabled)
+		{
+			g_two_pass_disabled = true;
+			logf("two-pass TSR: resolve was missed or invalid three times; leaving TSR running. Try tsr_history_100=1.");
+		}
+		if (g_engine != nullptr)
+			g_engine->invalidate_history();
+	}
+
+	bool on_resolve(command_list *cmd, cmd_state &st, const pipeline_info &pi)
 	{
 		if (!g_pending.valid || g_engine == nullptr)
 			return false;
@@ -564,14 +576,14 @@ namespace
 			return false;   // some other shader with the same binding layout
 
 		g_pending.valid = false;
-		g_unconsumed = 0;
 
 		uint8_t cb[cb_resolve::size];
 		tsr_outputs out;
 		if (!view_info(dev, st, descriptor_type::unordered_access_view, 0, out.out0, out.out0_vd))
 		{
 			if (log_gate("resolve_out", 2, 3000))
-				logf("Resolve %016llx: could not find its output texture, TSR's resolve runs on stale history. State: %s", pi.hash, describe_state(dev, st).c_str());
+				logf("Resolve %016llx: could not find its output texture, TSR's own resolve runs. State: %s", pi.hash, describe_state(dev, st).c_str());
+			missed_resolve();
 			set_problem("Could not find the TSR resolve output");
 			return false;
 		}
@@ -583,10 +595,12 @@ namespace
 		if (cbr != cb_result::ok)
 		{
 			if (log_gate("resolve_cb", 2, 3000))
-				logf("Resolve %016llx: could not read its constant buffer (%s), TSR's resolve runs on stale history. State: %s", pi.hash, cb_result_str(cbr), describe_state(dev, st).c_str());
+				logf("Resolve %016llx: could not read its constant buffer (%s), TSR's own resolve runs. State: %s", pi.hash, cb_result_str(cbr), describe_state(dev, st).c_str());
+			missed_resolve();
 			set_problem(std::string("Could not read the TSR resolve settings: ") + cb_result_str(cbr));
 			return false;
 		}
+		g_unconsumed = 0;   // resolve was identified and validated, even if the backend later fails
 		view_info(dev, st, descriptor_type::unordered_access_view, 1, out.out1, out.out1_vd);
 		out.out_min = get<uint2>(cb, cb_resolve::output_min);
 		const uint2 omax = get<uint2>(cb, cb_resolve::output_max);
@@ -596,7 +610,7 @@ namespace
 		if (log_gate("resolve_info", 3, 3000))
 			logf("Resolve %016llx: output (%u,%u) %ux%u, half-size %s", pi.hash, out.out_min.x, out.out_min.y, out.out_size.x, out.out_size.y, out.write_half ? "yes" : "no");
 
-		const bool ok = g_engine->upscale(cmd, out, cfg);
+		const bool ok = g_engine->upscale(cmd, out, g_pending.settings);
 		restore_state(cmd, st);
 		if (ok && g_pending.fg_valid)
 			submit_fg(cmd, g_pending.fg, out.out_size);
@@ -638,14 +652,34 @@ namespace
 		{
 			logf("enabled again");
 			g_was_enabled = true;
+			if (g_engine != nullptr)
+				g_engine->retry_backends();
+			g_two_pass_disabled = false;
+			g_unconsumed = 0;
 		}
 		if (g_engine != nullptr && g_engine->failed())
 			return false;
 
 		if (pi.kind == pass_kind::tsr_update_history)
-			return on_update_history(cmd, *st, pi, cfg);
+		{
+			if (g_pending.valid)
+			{
+				g_pending.valid = false;
+				missed_resolve();
+			}
+			const bool replaced = on_update_history(cmd, *st, pi, cfg);
+			if (!replaced && !g_pending.valid && g_engine != nullptr)
+				g_engine->invalidate_history();
+			return replaced;
+		}
 		if (pi.kind == pass_kind::tsr_resolve_candidate)
-			return on_resolve(cmd, *st, pi, cfg);
+		{
+			const bool was_pending = g_pending.valid;
+			const bool replaced = on_resolve(cmd, *st, pi);
+			if (was_pending && !g_pending.valid && !replaced && g_engine != nullptr)
+				g_engine->invalidate_history();
+			return replaced;
+		}
 		return false;
 	}
 
@@ -713,6 +747,11 @@ namespace
 		if (dev != g_device)
 			return;
 		g_engine.reset();   // releases NGX before the device goes away
+		g_pending = {};
+		g_unconsumed = 0;
+		g_two_pass_disabled = false;
+		g_want_velocity = false;
+		g_input_w = 0; g_input_h = 0;
 		g_device = nullptr;
 		logf("D3D12 device destroyed");
 	}

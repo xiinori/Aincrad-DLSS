@@ -5,7 +5,7 @@
 -- face_motion (experimental): turns on per-bone motion vectors for every skinned mesh, so animated
 -- characters (faces included, when they're bone-driven) write proper motion data for DLSS/TSR.
 
-local SCRIPT_VERSION = "0.22.3"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
+local SCRIPT_VERSION = "0.22.4"   -- same as ADLSS_VERSION_NUMBER in the add-on (src/common.hpp)
 
 local INI_CANDIDATES = {
     "../AincradDLSS.ini",          -- working directory is Win64\ue4ss
@@ -743,7 +743,7 @@ end
 -- The ReShade add-on writes AincradDLSS.runtime.txt (game_max_fps=N) when frame generation limits
 -- the frame rate through the game's own cap. UE waits for that cap before it reads its clock, so
 -- each frame's time step matches when it reaches the screen. Re-applied after a map change.
-local maxfps = { applied = nil, pc = nil }
+local maxfps = { applied = nil, pc = nil, saved = nil }
 
 local function read_runtime()
     local _, path = read_ini()
@@ -752,7 +752,8 @@ local function read_runtime()
     if not f then return 0 end
     local text = f:read("*a")
     f:close()
-    return tonumber(text:match("game_max_fps%s*=%s*([%d%.]+)")) or 0
+    -- A malformed file is not a request to turn the limit off.
+    return tonumber(text:match("game_max_fps%s*=%s*([%d%.]+)"))
 end
 
 local function read_maxfps()
@@ -765,8 +766,20 @@ end
 
 local function maxfps_pass()
     local want = read_runtime()
+    if want == nil then return end
     local pc = pc_obj and pc_obj:IsValid() and pc_obj:GetAddress() or nil
     if want == 0 and not maxfps.applied then return end       -- never touched it: leave the game's value
+    if want > 0 and maxfps.saved == nil then
+        maxfps.saved = read_maxfps()
+        if maxfps.saved == nil then return end                -- don't override what we can't restore
+    end
+    if want == 0 and maxfps.applied then
+        if maxfps.saved ~= nil and console(string.format("t.MaxFPS %.2f", maxfps.saved)) then
+            log(string.format("frame cap: restored the game's t.MaxFPS %.2f", maxfps.saved))
+            maxfps.applied, maxfps.pc, maxfps.saved = nil, nil, nil
+        end
+        return
+    end
     if want == maxfps.applied and pc == maxfps.pc then
         -- The game sets t.MaxFPS itself at times (menus, loading, settings). Put ours back.
         local cur = read_maxfps()
@@ -781,11 +794,10 @@ local function maxfps_pass()
     end
     if console(string.format("t.MaxFPS %.2f", want)) then
         if want ~= maxfps.applied then
-            log((want > 0 and string.format("frame cap: t.MaxFPS %.2f", want) or "frame cap: t.MaxFPS 0 (off)")
+            log(string.format("frame cap: t.MaxFPS %.2f", want)
                 .. " (reads back as " .. tostring(read_maxfps()) .. ")")
         end
         maxfps.applied, maxfps.pc = want, pc
-        if want == 0 then maxfps.applied = nil end
     end
 end
 

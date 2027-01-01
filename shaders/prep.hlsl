@@ -16,7 +16,7 @@ cbuffer Constants : register(b0)
     uint2 ViewSize;         // InputInfo_ViewportSize
     int2  TranslucencyOffset;   // TranslucencyPixelPosMin - InputPixelPosMin
     uint  Flags;            // bit0 composite translucency, bit1 gamma velocity encoding, bit2 have depth, bit3 write reactive mask,
-                            // bit4 write raw motion
+                            // bit4 write raw motion, bit5 collect diagnostics
     uint  Pad0;
     uint2 TranslucencyMax;  // inclusive max pixel of the translucency texture
     uint2 OutShift;         // subtracted from output positions (FSR wants its inputs to start at 0,0)
@@ -97,7 +97,8 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
         OutRawMotion[o] = raw;
 
-        if (all((tid.xy & 7) == 0))
+        // Normal gameplay only needs periodic diagnostics. Never change motion output when sampling is off.
+        if ((Flags & 32u) && all((tid.xy & 7) == 0))
         {
             const float2 to_pixels = float2(ViewSize) * 0.5;
             const bool moving = length(v * to_pixels) > 0.5;
